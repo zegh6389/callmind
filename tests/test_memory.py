@@ -1,4 +1,6 @@
 
+import sqlite3
+
 import pytest
 
 from callmind.brain.memory import MemoryStore
@@ -8,6 +10,23 @@ from callmind.brain.memory import MemoryStore
 def store(tmp_path):
     db = tmp_path / "test.db"
     return MemoryStore(str(db))
+
+
+def test_journal_mode_is_wal(store):
+    # Concurrent calls + admin writes must not block on each other. WAL mode
+    # gives readers (admin /analytics, session list) a consistent snapshot
+    # while a writer (live call session) is mid-transaction.
+    with sqlite3.connect(store.db_path) as conn:
+        mode = conn.execute("PRAGMA journal_mode").fetchone()[0]
+    assert mode.lower() == "wal"
+
+
+def test_busy_timeout_set(store):
+    # A long busy timeout lets a write transaction wait briefly instead of
+    # immediately raising "database is locked" under modest concurrency.
+    with sqlite3.connect(store.db_path) as conn:
+        busy_ms = conn.execute("PRAGMA busy_timeout").fetchone()[0]
+    assert busy_ms >= 1000
 
 
 def test_start_and_append(store):

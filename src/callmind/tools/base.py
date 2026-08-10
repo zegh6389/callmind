@@ -10,6 +10,13 @@ class ToolResult:
     summary: str
     data: dict = field(default_factory=dict)
     error: str = ""
+    # Stable error code so the session layer can route without string matching:
+    #   "missing_params"  - caller didn't provide required fields (ask to clarify)
+    #   "invalid_input"   - format / range check failed (ask to clarify)
+    #   "not_configured"  - integration not wired up for this business (escalate)
+    #   "tool_error"      - upstream failed (apologize, don't escalate)
+    #   ""                - success (code unused when success=True)
+    code: str = ""
 
 
 class ToolError(Exception):

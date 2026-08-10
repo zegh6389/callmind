@@ -24,6 +24,22 @@ def test_chunk_text_long():
     assert all(len(c) <= 250 for c in chunks)
 
 
+def test_chunk_text_overlap_zero_terminates():
+    # Sanity: chunk_text with overlap=0 still terminates for any input.
+    # (Theoretical infinite-loop edge case: overlap=0 AND chunk_size=1
+    # AND a `. ` right at position end. Defaults make this unreachable.)
+    import time
+
+    for text in (
+        "x" * 800 + ". " + "y" * 50,
+        "." * 100 + " y",
+        "no periods here at all " * 100,
+    ):
+        t0 = time.monotonic()
+        chunk_text(text, chunk_size=400, overlap=0)
+        assert time.monotonic() - t0 < 1.0, "chunk_text hung on overlap=0 input"
+
+
 def test_vector_store_search(tmp_path):
     store = VectorStore("biz", str(tmp_path))
     chunks = ["hours are 9-5", "we close on Sunday", "free shipping over 50"]

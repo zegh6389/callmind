@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import re
 import time
@@ -244,7 +245,11 @@ class CallSession:
             log.info("intent=escalation -> human handoff")
             await self._speak_llm_reply(user_text, skip_llm=True, fixed_reply=ESCALATION_TEXT)
             return
-        if intent and intent.confidence < self._escalation_threshold:
+        # parse failure: don't trust the threshold (we have no real intent),
+        # but don't trap the caller in a clarify loop either. Proceed with
+        # the LLM reply path so the agent says something sensible.
+        parse_failed = bool(intent and intent.parse_failed)
+        if intent and not parse_failed and intent.confidence < self._escalation_threshold:
             log.info("low confidence %.2f -> ask to clarify", intent.confidence)
             await self._speak_llm_reply(
                 user_text,
@@ -268,6 +273,15 @@ class CallSession:
                 self.memory.append_message(self.call_id, "tool", f"{intent.label}: {result.summary}")
             elif result and not result.success:
                 log.warning("tool %s failed: %s", intent.label, result.error)
+                # not_configured -> integration missing for this business.
+                # Don't parrot "the tool failed" to the caller; hand off to a
+                # human who can finish the task.
+                if result.code == "not_configured":
+                    log.info("tool %s not configured -> escalate", intent.label)
+                    await self._speak_llm_reply(
+                        user_text, skip_llm=True, fixed_reply=ESCALATION_TEXT
+                    )
+                    return
                 rag_context = f"[Tool {intent.label} failed: {result.error}]"
         if intent and intent.label == "faq" and self.kb is not None and not self.kb.is_empty():
             rag_context = await self._retrieve_context(user_text)
@@ -376,10 +390,23 @@ class CallSession:
     def _barge_in(self) -> None:
         log.info("barge-in: caller spoke over agent")
         self._cancel.set()
+        task = self._response_task
+        if task and not task.done():
+            task.cancel()
+            # Drain the canceled task to completion. Without this, the next
+            # _finish_utterance() sees _response_task still pending and parks
+            # the new utterance; the canceled task's finally-block then skips
+            # parked-drain (it sees _cancel.is_set()), losing the utterance.
+            async def _drain() -> None:
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await task
+
+            self._barge_drain_task = asyncio.ensure_future(_drain())
+        # Free the response slot so the next utterance starts a new task
+        # immediately rather than parking into a slot the canceled task owns.
+        self._response_task = None
         self._parked_utterance = None
         self.state = "listening"
-        if self._response_task and not self._response_task.done():
-            self._response_task.cancel()
         while not self._send_queue.empty():
             try:
                 self._send_queue.get_nowait()

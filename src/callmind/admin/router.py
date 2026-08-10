@@ -100,7 +100,16 @@ async def delete_business(request: Request, business_id: str) -> None:
 
     p = Path(_kb_base(request)) / business_id
     if p.exists():
-        await asyncio.to_thread(shutil.rmtree, p, ignore_errors=True)
+        errors: list[str] = []
+
+        def _on_error(function, path, excinfo) -> None:
+            errors.append(f"{function.__name__} {path}: {excinfo[1]}")
+
+        await asyncio.to_thread(shutil.rmtree, p, onerror=_on_error)
+        if errors:
+            log.error("KB cleanup for %s left %d files: %s", business_id, len(errors), errors[:5])
+            # Don't pretend success: DB row is gone but data lingers.
+            raise HTTPException(500, f"KB cleanup incomplete: {len(errors)} files remain")
 
 
 # --- KB ---

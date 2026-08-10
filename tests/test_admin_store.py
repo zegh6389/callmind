@@ -1,3 +1,5 @@
+import sqlite3
+
 import pytest
 
 from callmind.admin.store import BusinessStore
@@ -6,6 +8,14 @@ from callmind.admin.store import BusinessStore
 @pytest.fixture
 def store(tmp_path):
     return BusinessStore(str(tmp_path / "admin.db"))
+
+
+def test_admin_journal_mode_is_wal(store):
+    # Mirror test_memory.test_journal_mode_is_wal: WAL is required so admin
+    # writes don't block on live call-session writes sharing the same DB.
+    with sqlite3.connect(store.db_path) as conn:
+        mode = conn.execute("PRAGMA journal_mode").fetchone()[0]
+    assert mode.lower() == "wal"
 
 
 def test_create_and_get(store):

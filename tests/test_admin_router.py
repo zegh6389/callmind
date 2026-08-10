@@ -1,5 +1,4 @@
 import asyncio
-from contextlib import asynccontextmanager
 
 import pytest
 from fastapi.testclient import TestClient
@@ -24,28 +23,6 @@ class FakeEmbeddings:
         ]
 
     async def close(self) -> None:
-        pass
-
-
-@asynccontextmanager
-async def _setup(tmp_path, monkeypatch):
-    db = tmp_path / "callmind.db"
-    monkeypatch.setenv("CALLMIND_MEMORY_DB_PATH", str(db))
-    monkeypatch.setenv("CALLMIND_KB_DIR", str(tmp_path / "kb"))
-
-    app.state.settings = type("S", (), {})()
-    app.state.settings.kb_dir = str(tmp_path / "kb")
-    app.state.settings.admin_token = "test-token"
-    app.state.embeddings = FakeEmbeddings()
-    from callmind.admin.store import BusinessStore
-    from callmind.brain.memory import MemoryStore
-
-    app.state.business_store = BusinessStore(str(db))
-    app.state.memory = MemoryStore(str(db))
-
-    try:
-        yield
-    finally:
         pass
 
 
@@ -88,6 +65,85 @@ def test_businesses_crud(client):
 
     r = client.get(f"/admin/businesses/{bid}", headers=TOKEN)
     assert r.status_code == 404
+
+
+def test_fake_embeddings_are_content_stable_and_distinct():
+    """Regression for CR#16: the test FakeEmbeddings must produce
+    vectors that (a) are stable for the same text regardless of position
+    in the batch, and (b) distinguish different texts in cosine space.
+
+    The old implementation produced identical-direction vectors (every
+    dimension held the same scalar), so cosine similarity could not
+    distinguish docs and order-dependent assertions could pass for the
+    wrong reasons.
+    """
+    emb = FakeEmbeddings(dim=8)
+
+    async def go():
+        a1 = await emb.embed(["hello"])
+        a2 = await emb.embed(["hello"])
+        b = await emb.embed(["world"])
+        # Same batch: same text twice should produce identical vectors.
+        ab = await emb.embed(["hello", "hello"])
+        return a1, a2, b, ab
+
+    a1, a2, b, ab = asyncio.run(go())
+    assert a1[0] == a2[0], "same text must produce identical vectors"
+    assert a1[0] == ab[0], "same text must produce identical vectors across batches"
+    assert a1[0] != b[0], "different texts must produce different vectors"
+    # And the vectors must not be all-identical-per-dimension (which would
+    # collapse cosine to a single direction).
+    assert len(set(a1[0])) > 1, "fake vector must not be a single repeated scalar"
+
+
+def test_delete_business_reports_kb_cleanup_failure(client, monkeypatch):
+    """Regression for CR#11: if on-disk KB cleanup fails, the endpoint must
+    NOT silently return 204. The DB row is gone but data lingers; the admin
+    needs to know so they can retry or investigate.
+
+    shutil.rmtree with ignore_errors=True swallows file-level errors. The
+    endpoint must detect the failure (via the onerror callback) and return
+    500 so the admin can re-run cleanup.
+    """
+    import shutil
+
+    captured = {}
+
+    def _fake_rmtree(path, **kwargs):
+        captured["ignore_errors"] = kwargs.get("ignore_errors", "__missing__")
+        captured["onerror"] = kwargs.get("onerror", "__missing__")
+        # If the router passed onerror (the new behavior), simulate a failure.
+        if kwargs.get("onerror") is not None:
+            kwargs["onerror"](shutil.rmtree, str(path), (OSError, OSError("permission denied"), None))
+            return
+        # If the router still uses ignore_errors=True (the old bug), fall
+        # through and swallow silently so the regression test fails.
+        for _ in range(2):  # double-check the endpoint isn't using both
+            pass
+
+    monkeypatch.setattr(shutil, "rmtree", _fake_rmtree)
+
+    r = client.post("/admin/businesses", headers=TOKEN, json={"name": "Acme"})
+    bid = r.json()["business"]["id"]
+    client.post(
+        f"/admin/businesses/{bid}/kb/docs",
+        headers=TOKEN,
+        json={"source": "faq", "text": "Hello world. " * 50},
+    )
+
+    r = client.delete(f"/admin/businesses/{bid}", headers=TOKEN)
+    # The endpoint must NOT use ignore_errors=True (the silent-swallow flag).
+    assert captured.get("ignore_errors") is False or captured.get("ignore_errors") == "__missing__", (
+        f"rmtree was called with ignore_errors={captured.get('ignore_errors')!r}; "
+        "the endpoint must surface cleanup failures, not swallow them."
+    )
+    # The endpoint MUST use the onerror callback so failures are detectable.
+    assert captured.get("onerror") is not None and captured.get("onerror") != "__missing__", (
+        "rmtree was called without onerror callback; per-file failures "
+        "would be invisible to the endpoint."
+    )
+    # Simulated onerror recorded one failure -> endpoint returns 500.
+    assert r.status_code == 500, r.text
 
 
 def test_kb_doc_create_and_delete(client):

@@ -50,6 +50,10 @@ class MemoryStore:
         conn = sqlite3.connect(self.db_path)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON")
+        # WAL lets readers (admin /analytics) see a snapshot while a writer
+        # (live call session) is mid-transaction. Without it, two concurrent
+        # writers raise "database is locked" almost immediately.
+        conn.execute("PRAGMA journal_mode = WAL")
         try:
             yield conn
         finally:

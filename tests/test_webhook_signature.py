@@ -77,11 +77,45 @@ def test_webhook_missing_signature_rejected():
     assert app.state.telnyx.calls == []
 
 
+def test_webhook_signature_uses_one_timestamp_for_sign_and_header():
+    """Regression for CR#18: signing and the request header must come from
+    the same int(time.time()) call. If the second changes between the two,
+    the server correctly rejects the test request.
+
+    This test pins the helper pattern: every webhook test that posts a
+    signed body must call `int(time.time())` once and reuse the value.
+    """
+    import time
+
+    from callmind.gateway.app import app
+
+    priv, pub = _keypair()
+    app.state.settings = Settings(
+        telnyx_webhook_public_key=base64.b64encode(pub).decode(),
+        public_ws_url="wss://voice.example.com/ws/call",
+    )
+    app.state.telnyx = FakeTelnyx()
+    c = TestClient(app)
+    body = json.dumps(_payload()).encode()
+    ts = int(time.time())  # ONE call, reused for both sign and header
+    sig = _sign(priv, ts, body)
+    r = c.post(
+        "/telnyx/webhook",
+        content=body,
+        headers={
+            "telnyx-signature-ed25519": sig,
+            "telnyx-timestamp": str(ts),
+        },
+    )
+    assert r.status_code == 200
+
+
 def test_webhook_missing_timestamp_rejected():
     priv, pub = _keypair()
     c = _boot(public_key=pub)
     body = json.dumps(_payload()).encode()
-    sig = _sign(priv, int(time.time()), body)
+    ts = int(time.time())
+    sig = _sign(priv, ts, body)
     r = c.post(
         "/telnyx/webhook",
         content=body,
@@ -95,12 +129,13 @@ def test_webhook_forged_signature_rejected():
     c = _boot(public_key=pub)
     body = json.dumps(_payload()).encode()
     forged_sig = base64.b64encode(b"\x00" * 64).decode()
+    ts = int(time.time())
     r = c.post(
         "/telnyx/webhook",
         content=body,
         headers={
             "telnyx-signature-ed25519": forged_sig,
-            "telnyx-timestamp": str(int(time.time())),
+            "telnyx-timestamp": str(ts),
         },
     )
     assert r.status_code == 401
@@ -112,13 +147,14 @@ def test_webhook_wrong_key_rejected():
     _, pub_b = _keypair()
     c = _boot(public_key=pub_b)
     body = json.dumps(_payload()).encode()
-    sig = _sign(priv_a, int(time.time()), body)
+    ts = int(time.time())
+    sig = _sign(priv_a, ts, body)
     r = c.post(
         "/telnyx/webhook",
         content=body,
         headers={
             "telnyx-signature-ed25519": sig,
-            "telnyx-timestamp": str(int(time.time())),
+            "telnyx-timestamp": str(ts),
         },
     )
     assert r.status_code == 401

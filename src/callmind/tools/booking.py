@@ -32,23 +32,24 @@ class BookingTool(Tool):
                 success=False,
                 summary="",
                 error=f"missing required field(s): {', '.join(missing)}",
+                code="missing_params",
             )
         date_str = str(params["date"]).strip()
         time_str = str(params["time"]).strip()
         if not _DATE_RE.match(date_str):
-            return ToolResult(success=False, summary="", error="date must be YYYY-MM-DD")
+            return ToolResult(success=False, summary="", error="date must be YYYY-MM-DD", code="invalid_input")
         if not _TIME_RE.match(time_str):
-            return ToolResult(success=False, summary="", error="time must be HH:MM")
+            return ToolResult(success=False, summary="", error="time must be HH:MM", code="invalid_input")
         try:
             d = date.fromisoformat(date_str)
             hh, mm = (int(x) for x in time_str.split(":"))
             start = datetime.combine(d, datetime.min.time()).replace(hour=hh, minute=mm)
         except ValueError as e:
-            return ToolResult(success=False, summary="", error=f"invalid date/time: {e}")
+            return ToolResult(success=False, summary="", error=f"invalid date/time: {e}", code="invalid_input")
         if hh < 0 or hh > 23 or mm < 0 or mm > 59:
-            return ToolResult(success=False, summary="", error="time out of range")
+            return ToolResult(success=False, summary="", error="time out of range", code="invalid_input")
         if d < datetime.now(UTC).date():
-            return ToolResult(success=False, summary="", error="booking date is in the past")
+            return ToolResult(success=False, summary="", error="booking date is in the past", code="invalid_input")
 
         event_id = uuid.uuid4().hex[:12]
         log.info(

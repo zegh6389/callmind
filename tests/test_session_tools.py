@@ -378,6 +378,69 @@ def test_session_closes_websocket_when_done(settings):
     assert ws.closed
 
 
+def test_barge_in_does_not_lose_followup_utterance(settings):
+    # Regression lock for CR#14: when VAD detects SPEECH_START and SPEECH_END
+    # while a previous _response_task is still running, the new utterance
+    # must be answered (not silently dropped). The old code cancelled the
+    # task without awaiting it; the new utterance parked into
+    # _parked_utterance, but the canceled task skipped the parked-drain
+    # because _cancel was already set.
+    class SlowLLM:
+        def __init__(self):
+            self.call_count = 0
+
+        async def stream_chat(self, messages, temperature=None, max_tokens=None):
+            self.call_count += 1
+            # Yield slowly so the response task is still alive when we barge in.
+            for word in ["first", "reply"]:
+                yield word + " "
+                await asyncio.sleep(0.05)
+
+        async def _synthetic(self, text):  # pragma: no cover - unused
+            for ch in text:
+                yield ch
+
+    tts = StubTTS()
+    ws = FakeWS()
+    ws.to_send = [
+        {"event": "start", "start": {"call_control_id": "c1", "from": "+155****1111", "to": "+155****0000"}},
+    ]
+    llm = SlowLLM()
+    session = CallSession(
+        ws=ws, adapter=StubAdapter(), settings=settings,
+        stt=StubSTT("ignored-text-doesnt-matter"), llm=llm, tts=tts,
+        embeddings=StubEmbeddings(),
+    )
+
+    async def drive():
+        await session._receive_loop()
+        session._vad.reset()
+        # First utterance -> kicks off the slow response task.
+        _push_audio(session)
+        _push_silence(session)
+        await asyncio.sleep(0.02)  # let the response task start streaming
+        # Now barge in: SPEECH_START during 'responding' state, then end.
+        session.state = "responding"  # force barge-in path
+        _push_audio(session)
+        _push_silence(session)
+        # Wait for both the original task and any followup to settle.
+        if session._response_task:
+            try:
+                await asyncio.wait_for(session._response_task, timeout=2.0)
+            except (TimeoutError, asyncio.CancelledError):
+                pass
+        # Allow followup (if started) to finish.
+        await asyncio.sleep(0.2)
+
+    asyncio.run(drive())
+    # The first call fired. The barge-in should have triggered a SECOND
+    # LLM call for the followup utterance. If we still see only 1 call,
+    # the new utterance was lost.
+    assert llm.call_count >= 2, (
+        f"barge-in lost followup utterance: llm called {llm.call_count}x, expected >=2"
+    )
+
+
 def test_embeddings_batches_large_input():
     """Large input must be split by config.embedding_batch_size."""
 
@@ -763,3 +826,67 @@ def test_tool_not_whitelisted_skipped(settings):
     )
     assert "hi there" in " ".join(tts.spoken).lower()
     assert not llm.call_log or len(llm.call_log) >= 1  # smalltalk -> only intent call
+
+
+def test_session_account_tool_not_configured_escalates(settings):
+    # Regression: account_status with stub_mode=False must NOT parrot
+    # "account lookup failed" to the caller. The right behavior is to
+    # escalate to a human, because the integration simply isn't wired up
+    # for this business yet.
+    llm = StubLLM([
+        '{"intent":"account_status","confidence":0.9}',  # intent classification
+        # If we fall through to the reply path, the LLM would also try.
+        # Escalation path returns early so this reply is unused.
+        "placeholder",
+    ])
+    tts = StubTTS()
+    ws = FakeWS()
+    ws.to_send = [
+        {"event": "start", "start": {"call_control_id": "c1", "from": "+155****1111", "to": "+155****0000"}},
+    ]
+    # Default stub_mode=False -> AccountTool returns code="not_configured".
+    router = ToolRouter(stub_mode=False)
+
+    session = CallSession(
+        ws=ws, adapter=StubAdapter(), settings=settings,
+        stt=StubSTT("what is my account balance on 5551234567"), llm=llm, tts=tts,
+        embeddings=StubEmbeddings(), tool_router=router,
+    )
+
+    async def run():
+        await session._receive_loop()
+        session._vad.reset()
+        _push_audio(session)
+        _push_silence(session)
+        if session._response_task:
+            try:
+                await asyncio.wait_for(session._response_task, timeout=2.0)
+            except TimeoutError:
+                pass
+
+    asyncio.run(run())
+    spoken = " ".join(tts.spoken).lower()
+    # Escalation path speaks ESCALATION_TEXT and skips the LLM reply.
+    assert "connect you with a human" in spoken
+    # Only the intent classification call should have happened.
+    assert len(llm.call_log) == 1
+
+
+def test_tool_result_codes_set_correctly():
+    # Sanity: every ToolResult on the unhappy path carries a code so the
+    # session layer can route without string-matching the error text.
+    from callmind.tools.account import AccountTool
+    from callmind.tools.booking import BookingTool
+
+    async def go():
+        booking = BookingTool()
+        account = AccountTool(stub_mode=False)
+        a = await booking.run({}, call_id="c", business_id="b")
+        b = await account.run({"caller_phone": "5551234567"}, call_id="c", business_id="b")
+        c = await account.run({}, call_id="c", business_id="b")
+        return a, b, c
+
+    a, b, c = asyncio.run(go())
+    assert a.success is False and a.code == "missing_params"
+    assert b.success is False and b.code == "not_configured"
+    assert c.success is False and c.code == "missing_params"

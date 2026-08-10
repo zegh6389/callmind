@@ -24,12 +24,18 @@ class AccountTool(Tool):
     ) -> ToolResult:
         phone = str(params.get("caller_phone") or params.get("account_id") or "").strip()
         if not phone:
-            return ToolResult(success=False, summary="", error="missing caller_phone or account_id")
+            return ToolResult(
+                success=False,
+                summary="",
+                error="missing caller_phone or account_id",
+                code="missing_params",
+            )
         if not self.stub_mode:
             return ToolResult(
                 success=False,
                 summary="",
                 error="account lookup not configured (CRM integration pending)",
+                code="not_configured",
             )
 
         # Deterministic stub: hash phone -> canned state. Real impl: call CRM.
