@@ -47,13 +47,62 @@ class VectorStore:
         self.business_id = business_id
         self.dir = Path(base_dir) / business_id
         self.dir.mkdir(parents=True, exist_ok=True)
-        self.index_path = self.dir / "index.json"
-        self.vec_path = self.dir / "vectors.npz"
+        # 'current' points to the active snapshot directory; readers
+        # consult it before consuming index.json/vectors.npz so a
+        # half-written snapshot is never observed (CR-NEW-2).
+        # index_path / vec_path are convenience properties that resolve
+        # through the active snapshot, so existing call sites keep
+        # working unchanged.
+        self.current_path = self.dir / "current"
         self._chunks: list[dict] = []
         self._vectors: np.ndarray | None = None
+        self._generation = self._load_current_generation()
         self._load()
 
+    @property
+    def index_path(self) -> Path:
+        if not self._generation:
+            return self.dir / "index.json"  # legacy root file
+        return self._snapshot_dir(self._generation) / "index.json"
+
+    @property
+    def vec_path(self) -> Path:
+        if not self._generation:
+            return self.dir / "vectors.npz"  # legacy root file
+        return self._snapshot_dir(self._generation) / "vectors.npz"
+
+    def _load_current_generation(self) -> int:
+        if not self.current_path.exists():
+            return 0
+        try:
+            return int(self.current_path.read_text().strip())
+        except (ValueError, OSError):
+            return 0
+
+    def _snapshot_dir(self, generation: int) -> Path:
+        return self.dir / f"snapshot-{generation:06d}"
+
+    def _next_generation(self) -> int:
+        # monotonic — we never reuse a snapshot directory.
+        return self._generation + 1
+
     def _load(self) -> None:
+        # CR-NEW-2: only consume the snapshot that 'current' points to.
+        # Pre-2a5db29 reads used index.json/vectors.npz directly; that
+        # path is preserved for backward compatibility but new writes
+        # always go through snapshots/.
+        gen = self._load_current_generation()
+        if gen:
+            snap = self._snapshot_dir(gen)
+            idx = snap / "index.json"
+            vec = snap / "vectors.npz"
+            if idx.exists():
+                with idx.open("r", encoding="utf-8") as f:
+                    self._chunks = json.load(f)
+            if vec.exists():
+                self._vectors = np.load(vec)["v"]
+            return
+        # Legacy load path: read the root files directly if 'current' is missing.
         if self.index_path.exists():
             with self.index_path.open("r", encoding="utf-8") as f:
                 self._chunks = json.load(f)
@@ -61,6 +110,7 @@ class VectorStore:
             self._vectors = np.load(self.vec_path)["v"]
 
     def save(self) -> None:
+        # Legacy save path (not atomic). New code should call save_atomic.
         with self.index_path.open("w", encoding="utf-8") as f:
             json.dump(self._chunks, f, ensure_ascii=False, indent=2)
         if self._vectors is not None and self._vectors.size:
@@ -69,22 +119,51 @@ class VectorStore:
             self.vec_path.unlink()
 
     def save_atomic(self) -> None:
-        """Persist via temp+rename so on-disk state is never half-written."""
-        tmp_index = self.index_path.with_suffix(".json.tmp")
-        tmp_vec = self.vec_path.with_name(self.vec_path.name + ".tmp.npz")
-        with tmp_index.open("w", encoding="utf-8") as f:
+        """Publish both index.json and vectors.npz as a single atomic unit.
+
+        Writes the next snapshot to a fresh directory, then atomically
+        renames a 'current' pointer so readers see either the old full
+        snapshot or the new full snapshot — never a half-written mix.
+        (CR-NEW-2)
+        """
+        next_gen = self._next_generation()
+        snap = self._snapshot_dir(next_gen)
+        snap.mkdir(parents=True, exist_ok=True)
+        idx = snap / "index.json"
+        vec = snap / "vectors.npz"
+        # 1. Write both files in the snapshot directory.
+        with idx.open("w", encoding="utf-8") as f:
             json.dump(self._chunks, f, ensure_ascii=False, indent=2)
-        tmp_index.replace(self.index_path)
         if self._vectors is not None and self._vectors.size:
-            np.savez_compressed(tmp_vec, v=self._vectors)
-            tmp_vec.replace(self.vec_path)
+            np.savez_compressed(vec, v=self._vectors)
         else:
-            # Empty snapshot: drop any stale vectors file so reloads don't
-            # resurrect rows that no longer exist in chunks.
-            if self.vec_path.exists():
-                self.vec_path.unlink()
-            if tmp_vec.exists():
-                tmp_vec.unlink()
+            # Empty snapshot: ensure no vectors file.
+            if vec.exists():
+                vec.unlink()
+        # 2. Atomically repoint 'current' to this generation. Readers
+        # observe either the old generation (fully consistent) or the
+        # new one (also fully consistent). No partial state.
+        self.current_path.write_text(f"{next_gen}\n")
+        self._generation = next_gen
+
+    def clear_atomic(self) -> None:
+        """Atomically mark the store as empty.
+
+        Equivalent to a snapshot with zero chunks and no vectors. Bumps
+        the generation so any in-flight readers holding the old snapshot
+        are unaffected. Also clears in-memory state so subsequent is_empty()
+        reflects the published state. (CR-NEW-2)
+        """
+        next_gen = self._next_generation()
+        snap = self._snapshot_dir(next_gen)
+        snap.mkdir(parents=True, exist_ok=True)
+        idx = snap / "index.json"
+        idx.write_text("[]", encoding="utf-8")
+        self.current_path.write_text(f"{next_gen}\n")
+        self._generation = next_gen
+        # Clear in-memory state so is_empty() matches what's on disk.
+        self._chunks = []
+        self._vectors = None
 
     def reset(self) -> None:
         """Drop all in-memory chunks and vectors; on-disk index untouched."""

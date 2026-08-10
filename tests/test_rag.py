@@ -102,6 +102,56 @@ def test_vector_store_save_atomic_writes_and_replaces(tmp_path):
     assert not list(tmp_path.glob("**/*.tmp*"))
 
 
+def test_vector_store_save_atomic_uses_current_pointer(tmp_path):
+    # CR-NEW-2: 'current' file lists the active generation. Readers
+    # consult it so they never observe a partial index/vectors pair.
+    store = VectorStore("biz", str(tmp_path))
+    store.add(["a"], [[1.0, 0.0]], source="t")
+    store.save_atomic()
+    assert store.current_path.exists()
+    gen = int(store.current_path.read_text().strip())
+    assert gen >= 1
+    snap = tmp_path / "biz" / f"snapshot-{gen:06d}"
+    assert (snap / "index.json").exists()
+    assert (snap / "vectors.npz").exists()
+
+
+def test_vector_store_reload_uses_current_pointer(tmp_path):
+    # After save_atomic, a fresh VectorStore reads from the snapshot
+    # that 'current' points to, not from the legacy root files.
+    store = VectorStore("biz", str(tmp_path))
+    store.add(["alpha"], [[1.0, 0.0]], source="t")
+    store.save_atomic()
+    store2 = VectorStore("biz", str(tmp_path))
+    assert len(store2._chunks) == 1
+    assert store2._chunks[0]["text"] == "alpha"
+
+
+def test_vector_store_atomic_swap_does_not_observe_partial_state(tmp_path):
+    # CR-NEW-2: between save_atomic calls, a reader should never see
+    # a mix of new index + old vectors or vice versa. We simulate
+    # this by checking that 'current' only advances after both files
+    # are written, and a fresh load returns a consistent snapshot.
+    store = VectorStore("biz", str(tmp_path))
+    store.add(["v1"], [[1.0, 0.0]], source="t")
+    store.save_atomic()
+    g1 = int(store.current_path.read_text().strip())
+
+    # Second save: completely different content.
+    store.reset()
+    store.add(["v2"], [[0.0, 1.0]], source="t")
+    store.save_atomic()
+    g2 = int(store.current_path.read_text().strip())
+    assert g2 > g1
+
+    # Reload must reflect the latest snapshot, atomically.
+    fresh = VectorStore("biz", str(tmp_path))
+    assert len(fresh._chunks) == 1
+    assert fresh._chunks[0]["text"] == "v2"
+    # The old snapshot directory still exists on disk (cheap GC).
+    assert (tmp_path / "biz" / f"snapshot-{g1:06d}").exists()
+
+
 def test_vector_store_save_atomic_empty_drops_stale_vectors(tmp_path):
     store = VectorStore("biz", str(tmp_path))
     store.add(["a"], [[1.0, 0.0]], source="t")
@@ -110,8 +160,8 @@ def test_vector_store_save_atomic_empty_drops_stale_vectors(tmp_path):
     # Simulate clearing in-memory state (e.g. delete-kb-doc with no survivors).
     store.reset()
     store.save_atomic()
-    assert store.index_path.exists()
-    assert not store.vec_path.exists()
+    # Legacy root vec_path should not reappear; new snapshot is the active one.
+    assert not (tmp_path / "biz" / "vectors.npz").exists()
     # Reload from disk and verify no stale vectors come back.
     reloaded = VectorStore("biz", str(tmp_path))
     assert reloaded.is_empty()
@@ -119,6 +169,27 @@ def test_vector_store_save_atomic_empty_drops_stale_vectors(tmp_path):
     # And the store is still usable after the empty snapshot.
     reloaded.add(["c"], [[0.0, 1.0]], source="t")
     assert [h[0] for h in reloaded.search([0.0, 1.0], top_k=1)] == ["c"]
+
+
+def test_vector_store_clear_atomic(tmp_path):
+    # CR-NEW-2: clear_atomic publishes an empty snapshot via 'current'
+    # pointer, leaving old generation intact for in-flight readers.
+    store = VectorStore("biz", str(tmp_path))
+    store.add(["a"], [[1.0, 0.0]], source="t")
+    store.save_atomic()
+    g_old = int(store.current_path.read_text().strip())
+
+    store.clear_atomic()
+    g_new = int(store.current_path.read_text().strip())
+    assert g_new > g_old
+    assert store.is_empty()
+
+    # Reload sees the empty snapshot, not the old one.
+    fresh = VectorStore("biz", str(tmp_path))
+    assert fresh.is_empty()
+    assert fresh.search([1.0, 0.0], top_k=2) == []
+    # Old snapshot is still on disk (cheap to GC later).
+    assert (tmp_path / "biz" / f"snapshot-{g_old:06d}").exists()
 
 
 def test_vector_store_search_zero_row_corpus_returns_empty(tmp_path):

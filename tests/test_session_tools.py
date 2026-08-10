@@ -825,7 +825,14 @@ def test_tool_not_whitelisted_skipped(settings):
         reply_text="Hi there!",
     )
     assert "hi there" in " ".join(tts.spoken).lower()
-    assert not llm.call_log or len(llm.call_log) >= 1  # smalltalk -> only intent call
+    # CR-NEW-5: smalltalk path makes exactly 2 LLM calls (intent
+    # classification + final reply). The previous assertion
+    # `not llm.call_log or len(...) >= 1` was a tautology (always true).
+    # Pin the actual contract.
+    assert len(llm.call_log) == 2, (
+        f"smalltalk path should call the LLM twice (intent + reply); "
+        f"got {len(llm.call_log)} calls"
+    )
 
 
 def test_session_account_tool_not_configured_escalates(settings):

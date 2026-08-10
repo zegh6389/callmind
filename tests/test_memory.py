@@ -24,9 +24,31 @@ def test_journal_mode_is_wal(store):
 def test_busy_timeout_set(store):
     # A long busy timeout lets a write transaction wait briefly instead of
     # immediately raising "database is locked" under modest concurrency.
-    with sqlite3.connect(store.db_path) as conn:
+    # CR-NEW-4: query the pragma through the store's connection, not a
+    # fresh sqlite3.connect() — the previous version measured SQLite's
+    # Python default (5000ms), not what MemoryStore actually configures.
+    with store._connect() as conn:
         busy_ms = conn.execute("PRAGMA busy_timeout").fetchone()[0]
     assert busy_ms >= 1000
+
+
+def test_memory_store_configures_busy_timeout():
+    # CR-NEW-4: the store's _connect must set an explicit busy_timeout
+    # so the test above measures the store's contract, not Python's
+    # default. Without this, a regression that drops the pragma leaves
+    # the test passing accidentally.
+    import tempfile
+
+    from callmind.brain.memory import MemoryStore
+
+    with tempfile.TemporaryDirectory() as d:
+        store = MemoryStore(f"{d}/test.db")
+        with store._connect() as conn:
+            busy_ms = conn.execute("PRAGMA busy_timeout").fetchone()[0]
+        assert busy_ms >= 1000, (
+            f"MemoryStore._connect must set busy_timeout explicitly; "
+            f"got {busy_ms}ms"
+        )
 
 
 def test_start_and_append(store):

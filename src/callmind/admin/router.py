@@ -91,9 +91,10 @@ def update_business(request: Request, business_id: str, body: BusinessUpdate) ->
 
 @router.delete("/businesses/{business_id}", status_code=204)
 async def delete_business(request: Request, business_id: str) -> None:
-    if not _biz(request).delete_business(business_id):
-        raise HTTPException(404, "business not found")
-    # Drop on-disk KB without blocking the event loop on large trees.
+    # Drop on-disk KB FIRST so a cleanup failure doesn't orphan the DB
+    # row. Order matters: cleanup-then-DB means a 500 leaves the business
+    # in place so the admin can retry; DB-then-cleanup would orphan the
+    # business and silently leave data on disk (CR-NEW-1).
     import asyncio
     import shutil
     from pathlib import Path
@@ -108,8 +109,10 @@ async def delete_business(request: Request, business_id: str) -> None:
         await asyncio.to_thread(shutil.rmtree, p, onerror=_on_error)
         if errors:
             log.error("KB cleanup for %s left %d files: %s", business_id, len(errors), errors[:5])
-            # Don't pretend success: DB row is gone but data lingers.
             raise HTTPException(500, f"KB cleanup incomplete: {len(errors)} files remain")
+
+    if not _biz(request).delete_business(business_id):
+        raise HTTPException(404, "business not found")
 
 
 # --- KB ---
@@ -158,9 +161,9 @@ async def delete_kb_doc(request: Request, business_id: str, doc_id: str) -> None
     texts = bs.list_chunk_texts(business_id, exclude_doc_id=doc_id)
     store = VectorStore(business_id, _kb_base(request))
     if not texts:
-        for f in (store.index_path, store.vec_path):
-            if f.exists():
-                f.unlink()
+        # Atomic empty snapshot: bump 'current' to a new gen with an empty
+        # index, leaving the old generation intact for in-flight readers.
+        store.clear_atomic()
     else:
         embeddings = request.app.state.embeddings
         try:

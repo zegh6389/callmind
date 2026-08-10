@@ -146,6 +146,58 @@ def test_delete_business_reports_kb_cleanup_failure(client, monkeypatch):
     assert r.status_code == 500, r.text
 
 
+def test_delete_business_retries_after_cleanup_failure(client, monkeypatch):
+    """Regression for CR-NEW-1 (post-commit full review): cleanup must run
+    BEFORE the DB row is deleted. Otherwise a 500 from cleanup leaves the
+    business row already gone, and a retry returns 404 instead of being
+    able to re-attempt the on-disk cleanup.
+    """
+    from callmind.admin.router import _kb_base  # type: ignore  # noqa: F401
+
+    r = client.post("/admin/businesses", headers=TOKEN, json={"name": "Acme"})
+    bid = r.json()["business"]["id"]
+    client.post(
+        f"/admin/businesses/{bid}/kb/docs",
+        headers=TOKEN,
+        json={"source": "faq", "text": "Hello world. " * 50},
+    )
+
+    import shutil
+
+    call_log: list[str] = []
+
+    def _flaky_rmtree(path, **kwargs):
+        call_log.append("rmtree")
+        # First call: simulate a transient failure (one unremovable file).
+        onerror = kwargs.get("onerror")
+        if onerror and not getattr(_flaky_rmtree, "_attempted", False):
+            _flaky_rmtree._attempted = True  # type: ignore[attr-defined]
+            onerror(shutil.rmtree, str(path), (OSError, OSError("locked"), None))
+            return
+        # Second call: succeed for real.
+        for f in path.rglob("*"):
+            f.unlink(missing_ok=True)
+        path.rmdir()
+
+    monkeypatch.setattr(shutil, "rmtree", _flaky_rmtree)
+
+    r1 = client.delete(f"/admin/businesses/{bid}", headers=TOKEN)
+    assert r1.status_code == 500, f"first attempt: expected 500, got {r1.status_code}"
+
+    # Business row must still exist so the admin can retry cleanup.
+    r_check = client.get(f"/admin/businesses/{bid}", headers=TOKEN)
+    assert r_check.status_code == 200, (
+        "business row was deleted despite cleanup failure; "
+        "a retry would now return 404. Endpoint must delete the DB row "
+        "only after KB cleanup succeeds."
+    )
+
+    # Retry: now rmtree succeeds.
+    r2 = client.delete(f"/admin/businesses/{bid}", headers=TOKEN)
+    assert r2.status_code == 204, f"retry: expected 204, got {r2.status_code}"
+    assert call_log.count("rmtree") == 2, "cleanup must run twice (first fails, second succeeds)"
+
+
 def test_kb_doc_create_and_delete(client):
     r = client.post("/admin/businesses", headers=TOKEN, json={"name": "Acme"})
     bid = r.json()["business"]["id"]

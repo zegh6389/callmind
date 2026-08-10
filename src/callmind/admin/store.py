@@ -56,6 +56,9 @@ class BusinessStore:
         conn.execute("PRAGMA foreign_keys = ON")
         # Match MemoryStore: WAL so admin writes coexist with live session writes.
         conn.execute("PRAGMA journal_mode = WAL")
+        # Explicit busy_timeout (CR-NEW-4): makes the contract unambiguous
+        # and lets tests verify the store's config, not Python's defaults.
+        conn.execute("PRAGMA busy_timeout = 5000")
         try:
             yield conn
         finally:

@@ -69,6 +69,7 @@ async def lifespan(app: FastAPI):
         endpoint=settings.embedding_endpoint,
         model=settings.embedding_model,
         embedding_type=settings.embedding_type,
+        batch_size=settings.embedding_batch_size,
     )
 
     app.state.settings = settings
