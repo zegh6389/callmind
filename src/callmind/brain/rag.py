@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
+import tempfile
 from pathlib import Path
 
 import numpy as np
@@ -79,6 +81,29 @@ class VectorStore:
         except (ValueError, OSError):
             return 0
 
+    def _save_atomic_current(self, next_gen: int) -> None:
+        """Atomically write 'current' so a crash mid-write never leaves
+        a partial/empty pointer on disk.
+
+        Path.write_text() truncates then writes — between those steps the
+        file is empty, so a process crash there causes _load_current_generation
+        to return 0 and the store silently falls back to a stale/legacy view.
+        os.replace() is atomic on the same filesystem on POSIX and Windows.
+        (CR-3-1)
+        """
+        fd, tmp_path = tempfile.mkstemp(prefix="current.", dir=str(self.dir))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(f"{next_gen}\n")
+            os.replace(tmp_path, self.current_path)
+        except Exception:
+            # If the rename fails, clean up the orphan temp file.
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+            raise
+
     def _snapshot_dir(self, generation: int) -> Path:
         return self.dir / f"snapshot-{generation:06d}"
 
@@ -143,7 +168,7 @@ class VectorStore:
         # 2. Atomically repoint 'current' to this generation. Readers
         # observe either the old generation (fully consistent) or the
         # new one (also fully consistent). No partial state.
-        self.current_path.write_text(f"{next_gen}\n")
+        self._save_atomic_current(next_gen)
         self._generation = next_gen
 
     def clear_atomic(self) -> None:
@@ -159,7 +184,7 @@ class VectorStore:
         snap.mkdir(parents=True, exist_ok=True)
         idx = snap / "index.json"
         idx.write_text("[]", encoding="utf-8")
-        self.current_path.write_text(f"{next_gen}\n")
+        self._save_atomic_current(next_gen)
         self._generation = next_gen
         # Clear in-memory state so is_empty() matches what's on disk.
         self._chunks = []

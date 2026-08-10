@@ -442,26 +442,44 @@ def test_barge_in_does_not_lose_followup_utterance(settings):
 
 
 def test_embeddings_batches_large_input():
-    """Large input must be split by config.embedding_batch_size."""
+    """Large input must be split by config.embedding_batch_size.
+
+    CR-3-6 (stale CR#16 variant): vectors must be distinguishable per
+    input text and the assertion must compare exact order. The previous
+    implementation returned [0.1]*4 for every text, so a reordered
+    batch response still passed this test.
+    """
 
     from callmind.llm.embeddings import MinimaxEmbeddings
 
     seen: list[tuple[str, ...]] = []
 
     class FakeResp:
+        # Counter is class-level so successive batches know their
+        # starting index in the original input list.
+        counter = 0
+
         def __init__(self, batch):
             self._batch = batch
+            self._start = FakeResp.counter
+            FakeResp.counter += len(batch)
             self.status_code = 200
 
         def json(self):
+            # Per-text distinguishable vectors: vector[i] = [i, i, i, i]
+            # so reversed order is detectable.
             return {
                 "base_resp": {"status_code": 0},
-                "vectors": [[0.1] * 4 for _ in self._batch],
+                "vectors": [
+                    [float(self._start + i)] * 4
+                    for i in range(len(self._batch))
+                ],
             }
 
     class FakeClient:
         def __init__(self, *a, **kw):
             self.batches = []
+            FakeResp.counter = 0  # reset for each test
 
         async def post(self, url, json):
             seen.append(tuple(json["texts"]))
@@ -478,8 +496,90 @@ def test_embeddings_batches_large_input():
     try:
         emb = MinimaxEmbeddings(api_key="x", base_url="http://x", batch_size=3)
         out = asyncio.run(emb.embed([f"text{i}" for i in range(7)]))
-        assert out == [[0.1] * 4] * 7
+        # Exact order: vector[i] should be [i, i, i, i] for text-i.
+        expected = [[float(i)] * 4 for i in range(7)]
+        assert out == expected, (
+            f"output order must match input order; got {out}, expected {expected}. "
+            "CR-3-6 regression: indistinguishable vectors would mask reordering."
+        )
         assert [len(b) for b in seen] == [3, 3, 1]
+    finally:
+        mod.httpx.AsyncClient = orig  # type: ignore[assignment]
+
+
+def test_embeddings_rejects_mismatched_batch_size():
+    # CR-3-2: if the embeddings endpoint returns a different number of
+    # vectors than the texts sent, raise rather than silently aligning
+    # the wrong vector with the wrong text.
+    from callmind.llm.embeddings import MinimaxEmbeddings
+
+    class FakeResp:
+        def __init__(self, batch, n_return):
+            self._batch = batch
+            self.status_code = 200
+
+        def json(self):
+            # Pretend the endpoint only returned 1 vector for a 3-text batch.
+            return {
+                "base_resp": {"status_code": 0},
+                "vectors": [[0.1] * 4] * 1,
+            }
+
+    class FakeClient:
+        def __init__(self, *a, **kw):
+            pass
+
+        async def post(self, url, json):
+            return FakeResp(json["texts"], n_return=len(json["texts"]))
+
+        async def aclose(self):
+            pass
+
+    from callmind.llm import embeddings as mod
+
+    orig = mod.httpx.AsyncClient
+    mod.httpx.AsyncClient = FakeClient  # type: ignore[assignment]
+    try:
+        emb = MinimaxEmbeddings(api_key="x", base_url="http://x", batch_size=3)
+        with pytest.raises(RuntimeError, match="batch size mismatch"):
+            asyncio.run(emb.embed(["a", "b", "c"]))
+    finally:
+        mod.httpx.AsyncClient = orig  # type: ignore[assignment]
+
+
+def test_embeddings_rejects_runaway_batch_size():
+    # CR-3-2: also reject responses that return MORE vectors than asked.
+    from callmind.llm.embeddings import MinimaxEmbeddings
+
+    class FakeResp:
+        def __init__(self, batch):
+            self.status_code = 200
+
+        def json(self):
+            # Return 3 vectors for a 1-text batch.
+            return {
+                "base_resp": {"status_code": 0},
+                "vectors": [[0.1] * 4] * 3,
+            }
+
+    class FakeClient:
+        def __init__(self, *a, **kw):
+            pass
+
+        async def post(self, url, json):
+            return FakeResp(json["texts"])
+
+        async def aclose(self):
+            pass
+
+    from callmind.llm import embeddings as mod
+
+    orig = mod.httpx.AsyncClient
+    mod.httpx.AsyncClient = FakeClient  # type: ignore[assignment]
+    try:
+        emb = MinimaxEmbeddings(api_key="x", base_url="http://x", batch_size=3)
+        with pytest.raises(RuntimeError, match="batch size mismatch"):
+            asyncio.run(emb.embed(["only-one"]))
     finally:
         mod.httpx.AsyncClient = orig  # type: ignore[assignment]
 

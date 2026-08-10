@@ -174,9 +174,15 @@ def test_delete_business_retries_after_cleanup_failure(client, monkeypatch):
             _flaky_rmtree._attempted = True  # type: ignore[attr-defined]
             onerror(shutil.rmtree, str(path), (OSError, OSError("locked"), None))
             return
-        # Second call: succeed for real.
-        for f in path.rglob("*"):
-            f.unlink(missing_ok=True)
+        # Second call: succeed for real. Walk bottom-up so directories
+        # are removed before their contents (CR-3-4: rglob + unlink
+        # fails when the directory contains other directories like the
+        # snapshot-NNNNNN subdirectories).
+        for entry in sorted(path.rglob("*"), key=lambda e: len(e.parts), reverse=True):
+            if entry.is_dir():
+                entry.rmdir()
+            else:
+                entry.unlink(missing_ok=True)
         path.rmdir()
 
     monkeypatch.setattr(shutil, "rmtree", _flaky_rmtree)

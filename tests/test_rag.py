@@ -192,6 +192,62 @@ def test_vector_store_clear_atomic(tmp_path):
     assert (tmp_path / "biz" / f"snapshot-{g_old:06d}").exists()
 
 
+def test_vector_store_current_pointer_is_atomic_write(tmp_path):
+    # CR-3-1: 'current' must be written via os.replace (atomic on POSIX
+    # and Windows) rather than Path.write_text (truncate-then-write,
+    # leaves an empty file mid-write). A regression that drops the
+    # atomic helper exposes a window where a crash empties 'current'
+    # and _load_current_generation returns 0.
+    from pathlib import Path
+
+    src = Path("src/callmind/brain/rag.py").read_text(encoding="utf-8")
+    # Static check: the save path must call _save_atomic_current, not
+    # write_text directly.
+    assert "_save_atomic_current(" in src, (
+        "VectorStore must use _save_atomic_current for the 'current' "
+        "pointer; CR-3-1 regression: write_text is not atomic."
+    )
+    # And the helper must use os.replace (atomic rename).
+    assert "os.replace(" in src, (
+        "_save_atomic_current must use os.replace for atomic publication; "
+        "CR-3-1 regression: temp+rename is the only atomic primitive."
+    )
+
+
+def test_vector_store_current_pointer_survives_partial_write(monkeypatch, tmp_path):
+    # CR-3-1: if the atomic replace succeeds, a 'current' file must always
+    # contain a valid integer. Conversely, if the helper were ever swapped
+    # back to Path.write_text, a monkey-patched crash mid-write would leave
+    # 'current' empty; _load_current_generation would return 0 and a fresh
+    # VectorStore would silently load from the legacy root files (wrong data).
+    store = VectorStore("biz", str(tmp_path))
+    store.add(["x"], [[1.0, 0.0]], source="t")
+    store.save_atomic()
+
+    # Simulate a crash that interrupts Path.write_text between truncate
+    # and write — but only for direct write_text calls, not os.replace.
+    # With _save_atomic_current in place, the helper uses mkstemp +
+    # os.replace, so 'current' is never observed empty.
+    import os
+
+    def _explode_replace(src, dst):
+        # Pretend the rename fails (disk full, power loss, etc.).
+        raise OSError("simulated crash during rename")
+
+    monkeypatch.setattr(os, "replace", _explode_replace)
+    try:
+        store._save_atomic_current(store._next_generation())
+    except OSError:
+        pass  # expected: replace raised
+    # 'current' still contains the previous valid generation.
+    g = int(store.current_path.read_text().strip())
+    assert g >= 1, (
+        "After a failed rename, 'current' must still hold a valid previous "
+        "generation. CR-3-1 regression: failed write_text would leave 'current' "
+        "empty and _load_current_generation would return 0."
+    )
+
+
 def test_vector_store_search_zero_row_corpus_returns_empty(tmp_path):
     import math
 

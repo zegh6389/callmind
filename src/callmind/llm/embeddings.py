@@ -12,7 +12,7 @@ class MinimaxEmbeddings:
         self,
         api_key: str,
         base_url: str = "https://api.minimax.io/v1",
-        endpoint: str = "/v1/embeddings",
+        endpoint: str = "/embeddings",
         model: str = "embo-01",
         embedding_type: str = "db",
         batch_size: int = 32,
@@ -24,7 +24,7 @@ class MinimaxEmbeddings:
         self._client = httpx.AsyncClient(
             base_url=base_url,
             headers={"Authorization": f"Bearer {api_key}"},
-            timeout=httpx.Timeout(30.0, connect=10.0),
+            timeout=httpx.Timeout(60.0, connect=10.0),
         )
 
     async def embed(self, texts: list[str]) -> list[list[float]]:
@@ -46,8 +46,15 @@ class MinimaxEmbeddings:
             if base.get("status_code", 0) != 0:
                 raise RuntimeError(f"embeddings error: {base}")
             vectors = obj.get("vectors") or []
-            if not vectors:
-                raise RuntimeError("embeddings returned no vectors")
+            # CR-3-2: validate the response contains exactly len(batch)
+            # vectors. The endpoint may return fewer (partial batch) or
+            # more (runaway response) — both would silently misalign
+            # vectors with their source texts downstream.
+            if len(vectors) != len(batch):
+                raise RuntimeError(
+                    f"embeddings batch size mismatch: sent {len(batch)} "
+                    f"texts, got {len(vectors)} vectors"
+                )
             all_vecs.extend(vectors)
         return all_vecs
 

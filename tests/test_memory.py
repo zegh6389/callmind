@@ -27,9 +27,15 @@ def test_busy_timeout_set(store):
     # CR-NEW-4: query the pragma through the store's connection, not a
     # fresh sqlite3.connect() — the previous version measured SQLite's
     # Python default (5000ms), not what MemoryStore actually configures.
+    # CR-3-5: assert the configured value (5000), not `>= 1000` — the
+    # latter is true even when the store sets nothing.
     with store._connect() as conn:
         busy_ms = conn.execute("PRAGMA busy_timeout").fetchone()[0]
-    assert busy_ms >= 1000
+    assert busy_ms == 5000, (
+        f"MemoryStore must set busy_timeout=5000 explicitly; got {busy_ms}ms. "
+        f"CR-3-5 regression: a weak assertion (>=1000) would let a drop "
+        f"back to Python's default pass silently."
+    )
 
 
 def test_memory_store_configures_busy_timeout():
@@ -37,17 +43,36 @@ def test_memory_store_configures_busy_timeout():
     # so the test above measures the store's contract, not Python's
     # default. Without this, a regression that drops the pragma leaves
     # the test passing accidentally.
+    # CR-3-5: monkeypatch sqlite3.connect with timeout=0 to defeat
+    # Python's default 5000ms so the assertion truly checks the
+    # store's contract.
+    import sqlite3 as real_sqlite3
     import tempfile
+    import unittest.mock
 
     from callmind.brain.memory import MemoryStore
 
-    with tempfile.TemporaryDirectory() as d:
+    real_connect = real_sqlite3.connect
+    calls: list[int] = []
+
+    def _connect_with_zero_timeout(path, *args, **kw):
+        kw.setdefault("timeout", 0)
+        calls.append(kw.get("timeout"))
+        return real_connect(path, *args, **kw)
+
+    with tempfile.TemporaryDirectory() as d, unittest.mock.patch.object(
+        real_sqlite3, "connect", _connect_with_zero_timeout
+    ):
         store = MemoryStore(f"{d}/test.db")
         with store._connect() as conn:
             busy_ms = conn.execute("PRAGMA busy_timeout").fetchone()[0]
-        assert busy_ms >= 1000, (
-            f"MemoryStore._connect must set busy_timeout explicitly; "
-            f"got {busy_ms}ms"
+        assert busy_ms == 5000, (
+            f"MemoryStore._connect must set busy_timeout=5000 explicitly; "
+            f"got {busy_ms}ms even with sqlite3.connect(timeout=0)"
+        )
+        assert calls and calls[0] == 0, (
+            "The test must force sqlite3.connect timeout=0 to verify the "
+            "store's explicit configuration, not Python's default 5000ms."
         )
 
 
