@@ -54,6 +54,11 @@ class BusinessStore:
         conn = sqlite3.connect(self.db_path)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON")
+        # Match MemoryStore: WAL so admin writes coexist with live session writes.
+        conn.execute("PRAGMA journal_mode = WAL")
+        # Explicit busy_timeout (CR-NEW-4): makes the contract unambiguous
+        # and lets tests verify the store's config, not Python's defaults.
+        conn.execute("PRAGMA busy_timeout = 5000")
         try:
             yield conn
         finally:
@@ -142,14 +147,25 @@ class BusinessStore:
             conn.commit()
         return cur.rowcount > 0
 
-    def list_chunks_for_business(self, business_id: str) -> list[tuple[str, str]]:
+    def list_chunks_for_business(
+        self, business_id: str, exclude_doc_id: str | None = None
+    ) -> list[tuple[str, str]]:
         """Return (chunk_id, text) for all chunks of a business. Used by KB rebuild."""
         with self._lock, self._connect() as conn:
-            rows = conn.execute(
-                "SELECT id, text FROM kb_chunks WHERE business_id = ? ORDER BY doc_id, chunk_index",
-                (business_id,),
-            ).fetchall()
+            if exclude_doc_id is None:
+                rows = conn.execute(
+                    "SELECT id, text FROM kb_chunks WHERE business_id = ? ORDER BY doc_id, chunk_index",
+                    (business_id,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT id, text FROM kb_chunks WHERE business_id = ? AND doc_id != ? "
+                    "ORDER BY doc_id, chunk_index",
+                    (business_id, exclude_doc_id),
+                ).fetchall()
         return [(r["id"], r["text"]) for r in rows]
 
-    def list_chunk_texts(self, business_id: str) -> list[str]:
-        return [t for _, t in self.list_chunks_for_business(business_id)]
+    def list_chunk_texts(
+        self, business_id: str, exclude_doc_id: str | None = None
+    ) -> list[str]:
+        return [t for _, t in self.list_chunks_for_business(business_id, exclude_doc_id)]

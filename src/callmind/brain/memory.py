@@ -49,6 +49,16 @@ class MemoryStore:
     def _connect(self):
         conn = sqlite3.connect(self.db_path)
         conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys = ON")
+        # WAL lets readers (admin /analytics) see a snapshot while a writer
+        # (live call session) is mid-transaction. Without it, two concurrent
+        # writers raise "database is locked" almost immediately.
+        conn.execute("PRAGMA journal_mode = WAL")
+        # Explicit busy_timeout so concurrent writers wait briefly instead
+        # of immediately raising "database is locked". Set on every
+        # connection — sqlite3 defaults are fine (5s in Python 3.12+) but
+        # making it explicit removes ambiguity for tests and operators.
+        conn.execute("PRAGMA busy_timeout = 5000")
         try:
             yield conn
         finally:

@@ -1,10 +1,16 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
+import json
 import logging
+import time
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, Request, WebSocket
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+from fastapi import FastAPI, HTTPException, Request, WebSocket
 
 from ..admin.router import router as admin_router
 from ..admin.store import BusinessStore
@@ -15,6 +21,7 @@ from ..llm.minimax import MinimaxChat
 from ..stt.engine import WhisperSTT
 from ..telephony import create_adapter
 from ..telephony.client import TelnyxAPI
+from ..tools.router import ToolRouter
 from ..tts.minimax import MinimaxTTS
 from .session import CallSession
 
@@ -62,6 +69,7 @@ async def lifespan(app: FastAPI):
         endpoint=settings.embedding_endpoint,
         model=settings.embedding_model,
         embedding_type=settings.embedding_type,
+        batch_size=settings.embedding_batch_size,
     )
 
     app.state.settings = settings
@@ -69,6 +77,7 @@ async def lifespan(app: FastAPI):
     app.state.llm = llm
     app.state.tts = tts
     app.state.embeddings = embeddings
+    app.state.tool_router = ToolRouter(stub_mode=settings.tool_stub_mode)
     app.state.telnyx = TelnyxAPI(
         api_key=settings.telnyx_api_key,
         base_url=settings.telnyx_api_base,
@@ -80,6 +89,7 @@ async def lifespan(app: FastAPI):
     await llm.close()
     await tts.close()
     await embeddings.close()
+    app.state.stt.close()
     await app.state.telnyx.close()
 
 
@@ -94,21 +104,67 @@ async def health() -> dict:
 app.include_router(admin_router)
 
 
+def _verify_telnyx_signature(body: bytes, sig_b64: str, ts_str: str, public_key_b64: str, tolerance: int) -> bool:
+    if not (sig_b64 and ts_str and public_key_b64):
+        return False
+    try:
+        ts = int(ts_str)
+    except ValueError:
+        return False
+    if abs(int(time.time()) - ts) > tolerance:
+        return False
+    try:
+        pub_bytes = base64.b64decode(public_key_b64, validate=True)
+        sig = base64.b64decode(sig_b64, validate=True)
+    except (binascii.Error, ValueError):
+        return False
+    if len(pub_bytes) != 32 or len(sig) != 64:
+        return False
+    try:
+        pub = Ed25519PublicKey.from_public_bytes(pub_bytes)
+        pub.verify(sig, f"{ts}|".encode() + body)
+    except (InvalidSignature, ValueError):
+        return False
+    return True
+
+
 @app.post("/telnyx/webhook")
 async def telnyx_webhook(request: Request) -> dict:
-    body = await request.json()
-    data = body.get("data", {})
+    body = await request.body()
+    settings = app.state.settings
+    public_key = settings.telnyx_webhook_public_key
+    if not public_key:
+        log.error("telnyx_webhook_public_key not configured; rejecting webhook")
+        raise HTTPException(
+            503,
+            "webhook not enabled: set telnyx_webhook_public_key to receive Telnyx events",
+        )
+    sig = request.headers.get("telnyx-signature-ed25519", "")
+    ts = request.headers.get("telnyx-timestamp", "")
+    if not _verify_telnyx_signature(body, sig, ts, public_key, settings.telnyx_webhook_tolerance_seconds):
+        log.warning("rejected telnyx webhook: bad or missing signature")
+        raise HTTPException(401, "invalid webhook signature")
+
+    event = json.loads(body)
+    data = event.get("data", {})
     event_type = data.get("event_type")
     payload = data.get("payload", {})
     log.info("telnyx webhook: %s", event_type)
 
     if event_type == "call.initiated":
         call_control_id = payload.get("call_control_id")
-        settings = app.state.settings
         if call_control_id and settings.public_ws_url:
-            asyncio.create_task(
+            task = asyncio.create_task(
                 app.state.telnyx.answer_with_stream(call_control_id, settings.public_ws_url)
             )
+
+            def _log_task_failure(t: asyncio.Task) -> None:
+                if t.cancelled():
+                    return
+                if exc := t.exception():
+                    log.error("telnyx answer_with_stream failed: %s", exc)
+
+            task.add_done_callback(_log_task_failure)
         else:
             log.error("cannot answer call: missing call_control_id or public_ws_url")
     return {"status": "ok"}
@@ -126,5 +182,7 @@ async def ws_call(ws: WebSocket) -> None:
         llm=st.llm,
         tts=st.tts,
         embeddings=st.embeddings,
+        tool_router=st.tool_router,
+        business_store=st.business_store,
     )
     await session.run()

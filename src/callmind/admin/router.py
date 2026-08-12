@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+import hmac
 import logging
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 
 from ..brain import VectorStore, chunk_text
@@ -10,7 +11,22 @@ from .store import BusinessStore
 
 log = logging.getLogger("callmind.admin.router")
 
-router = APIRouter(prefix="/admin", tags=["admin"])
+
+async def require_admin_token(request: Request) -> None:
+    settings = request.app.state.settings
+    token = settings.admin_token
+    if not token:
+        raise HTTPException(503, "admin API not enabled: set admin_token")
+    expected = request.headers.get("x-admin-token", "")
+    if not hmac.compare_digest(token.encode(), expected.encode()):
+        raise HTTPException(401, "invalid admin token")
+
+
+router = APIRouter(
+    prefix="/admin",
+    tags=["admin"],
+    dependencies=[Depends(require_admin_token)],
+)
 
 
 def _biz(request: Request) -> BusinessStore:
@@ -74,16 +90,29 @@ def update_business(request: Request, business_id: str, body: BusinessUpdate) ->
 
 
 @router.delete("/businesses/{business_id}", status_code=204)
-def delete_business(request: Request, business_id: str) -> None:
-    if not _biz(request).delete_business(business_id):
-        raise HTTPException(404, "business not found")
-    # Also drop on-disk KB for that business.
+async def delete_business(request: Request, business_id: str) -> None:
+    # Drop on-disk KB FIRST so a cleanup failure doesn't orphan the DB
+    # row. Order matters: cleanup-then-DB means a 500 leaves the business
+    # in place so the admin can retry; DB-then-cleanup would orphan the
+    # business and silently leave data on disk (CR-NEW-1).
+    import asyncio
     import shutil
     from pathlib import Path
 
     p = Path(_kb_base(request)) / business_id
     if p.exists():
-        shutil.rmtree(p, ignore_errors=True)
+        errors: list[str] = []
+
+        def _on_error(function, path, excinfo) -> None:
+            errors.append(f"{function.__name__} {path}: {excinfo[1]}")
+
+        await asyncio.to_thread(shutil.rmtree, p, onerror=_on_error)
+        if errors:
+            log.error("KB cleanup for %s left %d files: %s", business_id, len(errors), errors[:5])
+            raise HTTPException(500, f"KB cleanup incomplete: {len(errors)} files remain")
+
+    if not _biz(request).delete_business(business_id):
+        raise HTTPException(404, "business not found")
 
 
 # --- KB ---
@@ -126,25 +155,29 @@ async def delete_kb_doc(request: Request, business_id: str, doc_id: str) -> None
     doc = bs.get_doc(doc_id)
     if not doc or doc["business_id"] != business_id:
         raise HTTPException(404, "doc not found")
-    bs.delete_doc(doc_id)
-    # Rebuild vector store from remaining chunks in DB.
-    texts = bs.list_chunk_texts(business_id)
+    # Stage 1: rebuild the new vector index in memory + atomically on disk
+    # BEFORE touching the source-of-truth DB. If anything below fails the
+    # DB row stays and the index can be rebuilt on the next attempt.
+    texts = bs.list_chunk_texts(business_id, exclude_doc_id=doc_id)
     store = VectorStore(business_id, _kb_base(request))
     if not texts:
-        # clear on-disk index
-
-        for f in (store.index_path, store.vec_path):
-            if f.exists():
-                f.unlink()
-        return
-    embeddings = request.app.state.embeddings
-    try:
-        vectors = await embeddings.embed(texts)
-    except Exception as e:
-        raise HTTPException(502, f"re-embed failed: {e}") from e
-    store.__init__(business_id, _kb_base(request))  # reset
-    store.add(texts, vectors, source="rebuild")
-    store.save()
+        # Atomic empty snapshot: bump 'current' to a new gen with an empty
+        # index, leaving the old generation intact for in-flight readers.
+        store.clear_atomic()
+    else:
+        embeddings = request.app.state.embeddings
+        try:
+            vectors = await embeddings.embed(texts)
+        except Exception as e:
+            raise HTTPException(502, f"re-embed failed: {e}") from e
+        store.reset()
+        store.add(texts, vectors, source="rebuild")
+        try:
+            store.save_atomic()
+        except OSError as e:
+            raise HTTPException(500, f"persist index failed: {e}") from e
+    # Stage 2: only commit the DB delete once the new index is safely on disk.
+    bs.delete_doc(doc_id)
 
 
 # --- sessions + analytics ---

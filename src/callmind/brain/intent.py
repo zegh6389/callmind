@@ -29,6 +29,7 @@ INTENT_SYSTEM_PROMPT = (
 class Intent:
     label: str
     confidence: float
+    parse_failed: bool = False  # True when LLM returned un-parseable output
 
 
 _FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)```", re.DOTALL)
@@ -73,7 +74,11 @@ class IntentChain:
         obj = _extract_json(raw)
         if not obj:
             log.warning("intent parse failed: %s", raw[:200])
-            return Intent(label="smalltalk", confidence=0.0)
+            # Surface parse failure with confidence=0.0 so the escalation gate
+            # can act on it, but the session layer treats parse_failed=True
+            # as a signal to NOT enter the clarify-loop. Without this, a
+            # transient LLM formatting glitch would silently become chitchat.
+            return Intent(label="smalltalk", confidence=0.0, parse_failed=True)
         label = str(obj.get("intent", "smalltalk")).strip().lower()
         if label not in INTENT_LABELS:
             label = "smalltalk"

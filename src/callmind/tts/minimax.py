@@ -81,6 +81,13 @@ class MinimaxTTS:
                 audio_hex = (obj.get("data") or {}).get("audio")
                 if audio_hex:
                     yield bytes.fromhex(audio_hex)
+                status = (obj.get("data") or {}).get("status")
+                # CR-3-3: MiniMax t2a_v2 streams the integer status code
+                # `2` for completed. The previous check only accepted the
+                # string forms ("finished"/"done"/"complete") and would
+                # never break on the canonical end-of-stream signal.
+                if status in ("finished", "done", "complete", 2, "2"):
+                    break
 
     async def close(self) -> None:
         await self._client.aclose()
