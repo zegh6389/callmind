@@ -95,6 +95,9 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="CallMind Voice Gateway", lifespan=lifespan)
 
+# Strong references to fire-and-forget background tasks (see webhook handler).
+_BACKGROUND_TASKS: set[asyncio.Task] = set()
+
 
 @app.get("/health")
 async def health() -> dict:
@@ -145,10 +148,18 @@ async def telnyx_webhook(request: Request) -> dict:
         log.warning("rejected telnyx webhook: bad or missing signature")
         raise HTTPException(401, "invalid webhook signature")
 
-    event = json.loads(body)
-    data = event.get("data", {})
+    try:
+        event = json.loads(body)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        log.warning("rejected telnyx webhook: malformed JSON body")
+        raise HTTPException(400, "malformed JSON body") from None
+    data = event.get("data", {}) if isinstance(event, dict) else {}
+    if not isinstance(data, dict):
+        data = {}
     event_type = data.get("event_type")
     payload = data.get("payload", {})
+    if not isinstance(payload, dict):
+        payload = {}
     log.info("telnyx webhook: %s", event_type)
 
     if event_type == "call.initiated":
@@ -157,14 +168,18 @@ async def telnyx_webhook(request: Request) -> dict:
             task = asyncio.create_task(
                 app.state.telnyx.answer_with_stream(call_control_id, settings.public_ws_url)
             )
+            # Strong ref: the event loop only holds weak references to tasks;
+            # without this the fire-and-forget task can be GC'd mid-execution.
+            _BACKGROUND_TASKS.add(task)
 
-            def _log_task_failure(t: asyncio.Task) -> None:
+            def _on_done(t: asyncio.Task) -> None:
+                _BACKGROUND_TASKS.discard(t)
                 if t.cancelled():
                     return
                 if exc := t.exception():
                     log.error("telnyx answer_with_stream failed: %s", exc)
 
-            task.add_done_callback(_log_task_failure)
+            task.add_done_callback(_on_done)
         else:
             log.error("cannot answer call: missing call_control_id or public_ws_url")
     return {"status": "ok"}
