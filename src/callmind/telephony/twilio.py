@@ -50,10 +50,14 @@ class TwilioAdapter(TelephonyAdapter):
             except (binascii.Error, ValueError):
                 log.warning("twilio: malformed media payload")
                 return None
+            try:
+                seq = int(seq_raw) if seq_raw is not None else None
+            except (TypeError, ValueError):
+                seq = None  # non-numeric chunk id must not kill the session
             return MediaChunk(
                 payload=raw,
                 stream_id=data.get("streamSid"),
-                seq=int(seq_raw) if seq_raw else None,
+                seq=seq,
                 track=track,
             )
         if event == "stop":
