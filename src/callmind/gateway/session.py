@@ -101,7 +101,9 @@ class CallSession:
         )
         self._preroll: deque[np.ndarray] = deque(maxlen=settings.vad_preroll_frames)
         self._speech_chunks: list[np.ndarray] = []
-        self._parked_utterance: np.ndarray | None = None
+        # Queue (not a single slot) so rapid successive utterances while a
+        # response is running don't overwrite each other.
+        self._parked: deque[np.ndarray] = deque(maxlen=3)
         self._frame_leftover = b""
         self._send_queue: asyncio.Queue[tuple[str, bytes | None]] = asyncio.Queue(maxsize=200)
         self._cancel = asyncio.Event()
@@ -212,7 +214,7 @@ class CallSession:
         utterance16k = resample(utterance8k, TELEPHONY_RATE, STT_RATE)
         if self._response_task and not self._response_task.done():
             log.debug("utterance parked: response already running")
-            self._parked_utterance = utterance16k
+            self._parked.append(utterance16k)
             return
         self._response_task = asyncio.create_task(self._respond_audio(utterance16k))
 
@@ -350,11 +352,13 @@ class CallSession:
                     self.memory.append_message(self.call_id, "assistant", reply)
                 log.info("agent: %s", reply)
             self.state = "listening"
-            if not self._cancel.is_set():
-                parked = self._parked_utterance
-                self._parked_utterance = None
-                if parked is not None and self._response_task is asyncio.current_task():
-                    await self._respond_audio(parked)
+            if (
+                not self._cancel.is_set()
+                and self._parked
+                and self._response_task is asyncio.current_task()
+            ):
+                parked = self._parked.popleft()
+                await self._respond_audio(parked)
 
     def _messages(self, user_text: str, rag_context: str | None) -> list[dict[str, str]]:
         system = SYSTEM_PROMPT
@@ -405,7 +409,7 @@ class CallSession:
         # Free the response slot so the next utterance starts a new task
         # immediately rather than parking into a slot the canceled task owns.
         self._response_task = None
-        self._parked_utterance = None
+        self._parked.clear()
         self.state = "listening"
         while not self._send_queue.empty():
             try:
@@ -433,6 +437,11 @@ class CallSession:
                 await asyncio.sleep(FRAME_SECONDS)
         except asyncio.CancelledError:
             pass
+        except Exception:
+            # A dead sender would fill the queue and stall _speak_text on
+            # put() until close(); log and exit so the session can wind down.
+            log.exception("sender loop died; draining send queue")
+            self._cancel.set()
 
     async def close(self) -> None:
         self._cancel.set()
