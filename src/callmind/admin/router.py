@@ -145,7 +145,12 @@ async def create_kb_doc(request: Request, business_id: str, body: KbDocCreate) -
 
     store = VectorStore(business_id, _kb_base(request))
     store.add(chunks, vectors, source=body.source or "api")
-    store.save()
+    # save_atomic publishes a fresh snapshot + pointer swap; legacy save()
+    # would rewrite the LIVE snapshot dir in place while calls read it.
+    try:
+        store.save_atomic()
+    except OSError as e:
+        raise HTTPException(500, f"persist index failed: {e}") from e
     return {"doc": doc, "chunks": len(chunks)}
 
 
