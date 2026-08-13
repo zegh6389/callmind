@@ -252,6 +252,51 @@ def test_webhook_answer_failure_logged_not_swallowed(monkeypatch, caplog):
     )
 
 
+def test_webhook_malformed_json_body_rejected():
+    """Signature-valid but non-JSON body must 400, not crash with 500."""
+    priv, pub = _keypair()
+    app.state.settings = Settings(
+        telnyx_webhook_public_key=base64.b64encode(pub).decode(),
+        public_ws_url="wss://x/ws",
+    )
+    c = TestClient(app)
+    body = b"this is not json {"
+    ts = int(time.time())
+    sig = _sign(priv, ts, body)
+    r = c.post(
+        "/telnyx/webhook",
+        content=body,
+        headers={
+            "telnyx-signature-ed25519": sig,
+            "telnyx-timestamp": str(ts),
+        },
+    )
+    assert r.status_code == 400
+
+
+def test_webhook_non_dict_json_shapes_safe():
+    """JSON arrays/scalars and nested non-dicts must not crash the handler."""
+    priv, pub = _keypair()
+    app.state.settings = Settings(
+        telnyx_webhook_public_key=base64.b64encode(pub).decode(),
+        public_ws_url="wss://x/ws",
+    )
+    c = TestClient(app)
+    for shape in ([1, 2, 3], "just a string", {"data": "not-a-dict"}, {"data": {"payload": "x"}}):
+        body = json.dumps(shape).encode()
+        ts = int(time.time())
+        sig = _sign(priv, ts, body)
+        r = c.post(
+            "/telnyx/webhook",
+            content=body,
+            headers={
+                "telnyx-signature-ed25519": sig,
+                "telnyx-timestamp": str(ts),
+            },
+        )
+        assert r.status_code == 200
+
+
 def test_app_router_uses_configured_stub_mode():
     from callmind.config import Settings
     from callmind.gateway.app import app

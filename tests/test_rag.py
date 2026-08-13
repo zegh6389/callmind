@@ -248,6 +248,21 @@ def test_vector_store_current_pointer_survives_partial_write(monkeypatch, tmp_pa
     )
 
 
+def test_vector_store_prunes_old_snapshots(tmp_path):
+    store = VectorStore("biz", str(tmp_path))
+    for i in range(5):
+        store.reset()
+        store.add([f"text-{i}"], [[1.0, float(i)]], source="t")
+        store.save_atomic()
+    # Keep=2: only the two most recent snapshot dirs survive.
+    snaps = sorted(p.name for p in store.dir.glob("snapshot-*"))
+    assert len(snaps) == 2
+    assert snaps[-1] == "snapshot-000005"
+    # Current still resolves and loads fine.
+    reloaded = VectorStore("biz", str(tmp_path))
+    assert [h[0] for h in reloaded.search([1.0, 4.0], top_k=1)] == ["text-4"]
+
+
 def test_vector_store_search_zero_row_corpus_returns_empty(tmp_path):
     import math
 

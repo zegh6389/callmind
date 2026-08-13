@@ -43,11 +43,10 @@ class BookingTool(Tool):
         try:
             d = date.fromisoformat(date_str)
             hh, mm = (int(x) for x in time_str.split(":"))
+            # replace() raises ValueError for out-of-range hour/minute.
             start = datetime.combine(d, datetime.min.time()).replace(hour=hh, minute=mm)
         except ValueError as e:
             return ToolResult(success=False, summary="", error=f"invalid date/time: {e}", code="invalid_input")
-        if hh < 0 or hh > 23 or mm < 0 or mm > 59:
-            return ToolResult(success=False, summary="", error="time out of range", code="invalid_input")
         if d < datetime.now(UTC).date():
             return ToolResult(success=False, summary="", error="booking date is in the past", code="invalid_input")
 

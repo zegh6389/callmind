@@ -191,7 +191,8 @@ async def delete_kb_doc(request: Request, business_id: str, doc_id: str) -> None
 @router.get("/sessions")
 def list_sessions(request: Request, business_id: str | None = None, limit: int = 50) -> dict:
     mem = request.app.state.memory
-    return {"sessions": mem.list_sessions(business_id=business_id, limit=min(limit, 500))}
+    # SQLite treats LIMIT < 0 as "no limit" — clamp both ends.
+    return {"sessions": mem.list_sessions(business_id=business_id, limit=max(1, min(limit, 500)))}
 
 
 @router.get("/sessions/{call_id}")
