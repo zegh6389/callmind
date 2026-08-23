@@ -48,3 +48,4 @@ Thumbs.db
 
 # ngrok + tooling
 ngrok.yml
+callmind.db

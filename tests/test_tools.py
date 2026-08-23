@@ -23,32 +23,38 @@ def router():
 
 
 def test_booking_valid(booking):
+    from datetime import datetime, timedelta
+
+    future = (datetime.now(UTC).date() + timedelta(days=7)).isoformat()
     res = await_(
         booking.run,
         {
             "title": "Doctor visit",
-            "date": "2026-08-15",
+            "date": future,
             "time": "14:00",
             "caller_name": "Alice",
         },
     )
     assert res.success is True
     assert "Doctor visit" in res.summary
-    assert "2026-08-15" in res.summary
+    assert future in res.summary
     assert res.data["event_id"]
 
 
 def test_booking_missing_required_field(booking):
+    from datetime import datetime, timedelta
+
+    future = (datetime.now(UTC).date() + timedelta(days=7)).isoformat()
     res = await_(
         booking.run,
-        {"title": "Visit", "date": "2026-08-15"},
+        {"title": "Visit", "date": future},
     )
     assert res.success is False
     assert "time" in res.error.lower() or "missing" in res.error.lower()
 
 
 def test_booking_invalid_date_format(booking):
-    res = await_(booking.run, {"title": "X", "date": "15/08/2026", "time": "14:00", "caller_name": "A"})
+    res = await_(booking.run, {"title": "X", "date": "15/08/2030", "time": "14:00", "caller_name": "A"})
     assert res.success is False
 
 
@@ -64,23 +70,32 @@ def test_booking_rejects_past_date(booking):
     assert "past" in res.error.lower()
 
 
-def test_account_known_phone(account):
+def test_account_verified_phone(account):
     res = await_(
         account.run,
-        {"caller_phone": "+15551111111"},
+        {},
+        caller_phone="+15551111",
     )
     assert res.success is True
     assert res.data.get("account_id") or res.data.get("status")
 
 
-def test_account_missing_phone(account):
-    res = await_(account.run, {})
+def test_account_rejects_unverified_caller(account):
+    """IDOR guard: spoken numbers are not identity. No verified caller_phone
+    kwarg means the tool must refuse, regardless of what params carry."""
+    res = await_(account.run, {"caller_phone": "+155****1111"})
+    assert res.success is False
+    assert "verified" in res.error.lower() or "unverified" in res.error.lower()
+
+
+def test_account_missing_verified_identity(account):
+    res = await_(account.run, {}, caller_phone="")
     assert res.success is False
 
 
 def test_account_unavailable_when_stub_disabled():
     tool = AccountTool(stub_mode=False)
-    res = await_(tool.run, {"caller_phone": "15551234567"}, call_id="c", business_id="b")
+    res = await_(tool.run, {}, call_id="c", business_id="b", caller_phone="15551234567")
     assert res.success is False
     assert "not configured" in res.error.lower()
 

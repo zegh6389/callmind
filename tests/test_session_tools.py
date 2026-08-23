@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from collections.abc import AsyncIterator
 
 import numpy as np
@@ -172,6 +173,84 @@ def test_utterance_parked_while_previous_response_busy(settings):
     joined = " ".join(tts.spoken).lower()
     assert "first reply text" in joined
     assert "second reply text" in joined
+
+
+def test_grace_window_merges_paused_speech_into_one_turn(tmp_path):
+    """Mid-sentence pause must produce ONE LLM turn, not a second reply at
+    the trailing fragment (the live-call 'everything repeats twice' bug)."""
+    settings = Settings(
+        memory_db_path=str(tmp_path / "callmind.db"),
+        kb_dir=str(tmp_path / "kb"),
+        vad_min_speech_ms=0,
+        vad_preroll_frames=3,
+        vad_end_frames=2,
+        vad_start_frames=1,
+        utterance_grace_ms=200,
+        greeting="",
+    )
+    llm = StubLLM([
+        '{"intent":"smalltalk","confidence":0.9}',
+        "Single merged reply",
+    ], delay=0.05)
+    stt = StubSTT("hello")
+    tts = StubTTS()
+    session = CallSession(
+        ws=FakeWS(), adapter=StubAdapter(), settings=settings,
+        stt=stt, llm=llm, tts=tts, embeddings=StubEmbeddings(),
+    )
+    session.call_id = "c-grace"
+    session.memory.start_conversation("c-grace", settings.business_id, None)
+
+    async def run():
+        _push_audio(session)
+        _push_silence(session)  # SPEECH_END -> grace timer starts
+        assert session._response_task is None  # not committed yet
+        await asyncio.sleep(0.05)  # still inside the grace window
+        _push_audio(session)
+        _push_silence(session)  # resumed + paused again -> merges
+        await asyncio.sleep(0.4)  # let grace expire and turn complete
+        if session._response_task:
+            await asyncio.wait_for(session._response_task, timeout=2.0)
+
+    asyncio.run(run())
+    # One turn = one intent call + one reply call. Unmerged would be 4.
+    assert len(llm.call_log) == 2, f"expected 1 merged turn, got {len(llm.call_log)} LLM calls"
+    assert stt.calls == 1, f"expected 1 STT call on merged audio, got {stt.calls}"
+    assert "single merged reply" in " ".join(tts.spoken).lower()
+
+
+def test_echo_gate_drops_inbound_audio_while_playing(tmp_path):
+    """While agent output is queued (or within the tail), inbound frames are
+    dropped so the line's echo of our voice can't trigger VAD."""
+    settings = Settings(
+        memory_db_path=str(tmp_path / "callmind.db"),
+        kb_dir=str(tmp_path / "kb"),
+        vad_min_speech_ms=0,
+        vad_preroll_frames=3,
+        vad_end_frames=2,
+        vad_start_frames=1,
+        utterance_grace_ms=0,
+        echo_gate_ms=500,
+        greeting="",
+    )
+    session = CallSession(
+        ws=FakeWS(), adapter=StubAdapter(), settings=settings,
+        stt=StubSTT("x"), llm=StubLLM(["y"]), tts=StubTTS(),
+        embeddings=StubEmbeddings(),
+    )
+    # Simulate active playback: frames sitting in the send queue.
+    session._send_queue.put_nowait(("media", b"\xff" * 160))
+    _push_audio(session)
+    _push_audio(session)
+    assert not session._vad.in_speech  # gated: VAD never saw the frames
+    assert len(session._speech_chunks) == 0
+
+    # Drain + wait out the tail -> hearing returns.
+    session._send_queue.get_nowait()
+    session._last_send_mono = time.monotonic() - 1.0  # tail long past
+    _push_silence(session, n_frames=3)
+    _push_audio(session)
+    assert session._vad.in_speech
 
 
 def test_speech_start_captures_preroll_and_frame_once(settings):
@@ -729,6 +808,8 @@ def settings(tmp_path):
         vad_preroll_frames=3,
         vad_end_frames=2,
         vad_start_frames=1,
+        utterance_grace_ms=0,  # tests drive turns synchronously
+        echo_gate_ms=0,  # tests exercise barge-in directly
         greeting="",
     )
 
@@ -989,11 +1070,11 @@ def test_tool_result_codes_set_correctly():
         booking = BookingTool()
         account = AccountTool(stub_mode=False)
         a = await booking.run({}, call_id="c", business_id="b")
-        b = await account.run({"caller_phone": "5551234567"}, call_id="c", business_id="b")
-        c = await account.run({}, call_id="c", business_id="b")
+        b = await account.run({}, call_id="c", business_id="b", caller_phone="5551234567")
+        c = await account.run({}, call_id="c", business_id="b")  # no verified identity
         return a, b, c
 
     a, b, c = asyncio.run(go())
     assert a.success is False and a.code == "missing_params"
     assert b.success is False and b.code == "not_configured"
-    assert c.success is False and c.code == "missing_params"
+    assert c.success is False and c.code == "unverified_caller"

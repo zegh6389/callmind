@@ -3,6 +3,8 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
+import hashlib
+import hmac
 import json
 import logging
 import time
@@ -43,6 +45,8 @@ async def lifespan(app: FastAPI):
         language=settings.stt_language,
     )
     await asyncio.to_thread(stt.load)
+    # JIT CUDA kernels now, not on the caller's first word.
+    await asyncio.to_thread(stt.warmup)
 
     llm = MinimaxChat(
         api_key=settings.llm_api_key,
@@ -95,6 +99,29 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="CallMind Voice Gateway", lifespan=lifespan)
 
+# Strong references to fire-and-forget background tasks (see webhook handler).
+_BACKGROUND_TASKS: set[asyncio.Task] = set()
+
+# Concurrent /ws/call session counter (cap enforced in ws_call).
+_active_sessions: int = 0
+
+# Webhook replay cache: signatures are valid for a tolerance window, so a
+# captured request can be replayed inside it. Dedupe on ts|body hash.
+_WEBHOOK_SEEN: dict[str, float] = {}
+_WEBHOOK_TTL_SECONDS = 2 * 3600
+
+
+def _webhook_seen_before(body: bytes, ts_str: str) -> bool:
+    key = hashlib.sha256(f"{ts_str}|".encode() + body).hexdigest()
+    now = time.time()
+    # Purge expired entries (cheap: dict stays tiny under normal traffic).
+    for k in [k for k, t in _WEBHOOK_SEEN.items() if now - t > _WEBHOOK_TTL_SECONDS]:
+        _WEBHOOK_SEEN.pop(k, None)
+    if key in _WEBHOOK_SEEN:
+        return True
+    _WEBHOOK_SEEN[key] = now
+    return False
+
 
 @app.get("/health")
 async def health() -> dict:
@@ -145,10 +172,24 @@ async def telnyx_webhook(request: Request) -> dict:
         log.warning("rejected telnyx webhook: bad or missing signature")
         raise HTTPException(401, "invalid webhook signature")
 
-    event = json.loads(body)
-    data = event.get("data", {})
+    # Replay guard: Telnyx retries on timeout; a captured signed webhook is
+    # also replayable within the tolerance window. Dedupe on ts|body hash.
+    if _webhook_seen_before(body, ts):
+        log.info("telnyx webhook replay suppressed (already processed)")
+        return {"status": "ok"}
+
+    try:
+        event = json.loads(body)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        log.warning("rejected telnyx webhook: malformed JSON body")
+        raise HTTPException(400, "malformed JSON body") from None
+    data = event.get("data", {}) if isinstance(event, dict) else {}
+    if not isinstance(data, dict):
+        data = {}
     event_type = data.get("event_type")
     payload = data.get("payload", {})
+    if not isinstance(payload, dict):
+        payload = {}
     log.info("telnyx webhook: %s", event_type)
 
     if event_type == "call.initiated":
@@ -157,14 +198,18 @@ async def telnyx_webhook(request: Request) -> dict:
             task = asyncio.create_task(
                 app.state.telnyx.answer_with_stream(call_control_id, settings.public_ws_url)
             )
+            # Strong ref: the event loop only holds weak references to tasks;
+            # without this the fire-and-forget task can be GC'd mid-execution.
+            _BACKGROUND_TASKS.add(task)
 
-            def _log_task_failure(t: asyncio.Task) -> None:
+            def _on_done(t: asyncio.Task) -> None:
+                _BACKGROUND_TASKS.discard(t)
                 if t.cancelled():
                     return
                 if exc := t.exception():
                     log.error("telnyx answer_with_stream failed: %s", exc)
 
-            task.add_done_callback(_log_task_failure)
+            task.add_done_callback(_on_done)
         else:
             log.error("cannot answer call: missing call_control_id or public_ws_url")
     return {"status": "ok"}
@@ -172,17 +217,49 @@ async def telnyx_webhook(request: Request) -> dict:
 
 @app.websocket("/ws/call")
 async def ws_call(ws: WebSocket) -> None:
-    await ws.accept()
+    global _active_sessions
     st = app.state
-    session = CallSession(
-        ws=ws,
-        adapter=create_adapter(st.settings),
-        settings=st.settings,
-        stt=st.stt,
-        llm=st.llm,
-        tts=st.tts,
-        embeddings=st.embeddings,
-        tool_router=st.tool_router,
-        business_store=st.business_store,
-    )
-    await session.run()
+    settings = st.settings
+
+    # Auth: token via query param or Bearer header. Empty config = dev mode.
+    expected_token = settings.ws_auth_token
+    if expected_token:
+        provided = ws.query_params.get("token", "")
+        if not provided:
+            auth_header = ws.headers.get("authorization", "")
+            if auth_header.lower().startswith("bearer "):
+                provided = auth_header[7:].strip()
+        if not hmac.compare_digest(provided.encode(), expected_token.encode()):
+            await ws.close(code=4401)
+            log.warning("rejected /ws/call: bad or missing token")
+            return
+
+    # Concurrency cap so one client can't spawn unlimited paid sessions.
+    # Reserve the slot BEFORE the first await (ws.accept yields) so two
+    # simultaneous connections can't both pass the check.
+    if _active_sessions >= settings.ws_max_concurrent_sessions:
+        await ws.close(code=4429)
+        log.warning("rejected /ws/call: concurrent session limit reached (%d)", settings.ws_max_concurrent_sessions)
+        return
+    _active_sessions += 1
+
+    try:
+        await ws.accept()
+    except Exception:
+        _active_sessions -= 1
+        raise
+    try:
+        session = CallSession(
+            ws=ws,
+            adapter=create_adapter(settings),
+            settings=settings,
+            stt=st.stt,
+            llm=st.llm,
+            tts=st.tts,
+            embeddings=st.embeddings,
+            tool_router=st.tool_router,
+            business_store=st.business_store,
+        )
+        await session.run()
+    finally:
+        _active_sessions -= 1

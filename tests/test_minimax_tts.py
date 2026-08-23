@@ -97,3 +97,53 @@ def test_tts_breaks_on_status(monkeypatch, final_status):
     )
     assert chunks[0].hex() == "deadbeef"
     assert chunks[1].hex() == "cafebabe"
+
+
+def test_tts_drops_duplicate_final_chunk(monkeypatch):
+    """Live-call bug: MiniMax t2a_v2's final status=2 chunk re-sends the
+    ENTIRE audio, so every sentence played twice. Exact full repeats of
+    already-streamed audio must be dropped."""
+    client = _StubClient()
+    tts = MinimaxTTS(api_key="x", base_url="http://x")
+    tts._client = client  # type: ignore[assignment]
+
+    frames = [
+        {"data": {"audio": "aaaa", "status": 1}},
+        {"data": {"audio": "bbbb", "status": 1}},
+        # Final chunk repeats everything so far -> must be dropped.
+        {"data": {"audio": "aaaabbbb", "status": 2}},
+    ]
+    client.set_frames(frames)
+
+    chunks: list[bytes] = []
+
+    async def collect():
+        async for c in tts.synthesize_stream("hello"):
+            chunks.append(c)
+
+    asyncio.run(collect())
+    assert [c.hex() for c in chunks] == ["aaaa", "bbbb"], (
+        "duplicate final chunk was played: caller would hear every sentence twice"
+    )
+
+
+def test_tts_keeps_incremental_final_chunk(monkeypatch):
+    """If the final chunk carries NEW audio (not a repeat), keep it."""
+    client = _StubClient()
+    tts = MinimaxTTS(api_key="x", base_url="http://x")
+    tts._client = client  # type: ignore[assignment]
+
+    frames = [
+        {"data": {"audio": "aaaa", "status": 1}},
+        {"data": {"audio": "bbbb", "status": 2}},  # new audio, not a repeat
+    ]
+    client.set_frames(frames)
+
+    chunks: list[bytes] = []
+
+    async def collect():
+        async for c in tts.synthesize_stream("hello"):
+            chunks.append(c)
+
+    asyncio.run(collect())
+    assert [c.hex() for c in chunks] == ["aaaa", "bbbb"]

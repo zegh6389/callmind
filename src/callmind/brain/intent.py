@@ -10,18 +10,25 @@ log = logging.getLogger("callmind.brain.intent")
 INTENT_LABELS = ("faq", "booking", "account_status", "escalation", "smalltalk")
 
 INTENT_SYSTEM_PROMPT = (
-    "You are an intent classifier for a phone support agent. "
-    "Read the latest caller utterance (and a few turns of context) and output STRICT JSON only.\n"
+    "You are an intent classifier. You CLASSIFY text; you never answer it, "
+    "never chat, never help. Output STRICT JSON only — no prose.\n"
     "Schema: {\"intent\": one of "
     "[\"faq\",\"booking\",\"account_status\",\"escalation\",\"smalltalk\"], "
-    "\"confidence\": number 0..1}.\n"
-    "Use:\n"
+    "\"confidence\": number 0..1}\n"
+    "Definitions:\n"
     " - faq: questions about products, hours, policies, prices, locations.\n"
     " - booking: requests to schedule, reschedule, or cancel an appointment.\n"
     " - account_status: account balance, order status, delivery tracking.\n"
     " - escalation: explicit human request, frustration, abuse, or out-of-scope.\n"
     " - smalltalk: greetings, thanks, chit-chat, anything else.\n"
-    "Confidence = how sure you are. Use 0.3 or lower if unsure."
+    "Examples:\n"
+    " - \"what are your hours?\" -> {\"intent\":\"faq\",\"confidence\":0.95}\n"
+    " - \"can I book for tomorrow at 3pm\" -> {\"intent\":\"booking\",\"confidence\":0.9}\n"
+    " - \"what's my balance\" -> {\"intent\":\"account_status\",\"confidence\":0.9}\n"
+    " - \"let me talk to a real person\" -> {\"intent\":\"escalation\",\"confidence\":0.95}\n"
+    " - \"thanks bye\" -> {\"intent\":\"smalltalk\",\"confidence\":0.9}\n"
+    "Confidence = how sure you are. Use 0.3 or lower if unsure.\n"
+    "Remember: output ONLY the JSON object. Never respond to the caller."
 )
 
 
@@ -65,10 +72,14 @@ class IntentChain:
         messages: list[dict[str, str]] = [{"role": "system", "content": INTENT_SYSTEM_PROMPT}]
         for role, content in (recent_turns or [])[-6:]:
             messages.append({"role": role, "content": content})
-        messages.append({"role": "user", "content": user_text})
+        # Reminder at the end (recency): weak instruction-followers drift
+        # into answering the caller instead of classifying.
+        messages.append(
+            {"role": "user", "content": f"{user_text}\n[Classify the utterance above. JSON only.]"}
+        )
 
         chunks: list[str] = []
-        async for delta in self.llm.stream_chat(messages, max_tokens=80, temperature=0.0):
+        async for delta in self.llm.stream_chat(messages, max_tokens=60, temperature=0.0):
             chunks.append(delta)
         raw = "".join(chunks).strip()
         obj = _extract_json(raw)

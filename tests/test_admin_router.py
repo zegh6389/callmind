@@ -256,6 +256,21 @@ def test_kb_after_delete_keeps_other_docs_searchable(client, tmp_path):
     assert all("widgets" not in t for t in texts)
 
 
+def test_sessions_negative_limit_clamped(client):
+    """SQLite treats LIMIT < 0 as unlimited; the API must clamp it."""
+    r = client.post("/admin/businesses", headers=TOKEN, json={"name": "Acme"})
+    bid = r.json()["business"]["id"]
+    mem = app.state.memory
+    for i in range(3):
+        mem.start_conversation(f"c{i}", bid, f"+1555000{i:04d}")
+    r = client.get("/admin/sessions", headers=TOKEN, params={"limit": -1})
+    assert r.status_code == 200
+    # Clamped to >=1, not "all rows unlimited" — and never an error.
+    assert len(r.json()["sessions"]) == 1
+    r = client.get("/admin/sessions", headers=TOKEN, params={"limit": 2})
+    assert len(r.json()["sessions"]) <= 2
+
+
 def test_sessions_and_analytics(client):
     r = client.post("/admin/businesses", headers=TOKEN, json={"name": "Acme"})
     bid = r.json()["business"]["id"]

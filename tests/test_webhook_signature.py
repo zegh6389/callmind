@@ -30,6 +30,19 @@ class FakeTelnyx:
         pass
 
 
+import pytest
+
+
+@pytest.fixture(autouse=True)
+def _clear_webhook_cache():
+    """Each test gets a clean replay cache (tests share the app/module)."""
+    from callmind.gateway.app import _WEBHOOK_SEEN
+
+    _WEBHOOK_SEEN.clear()
+    yield
+    _WEBHOOK_SEEN.clear()
+
+
 def _keypair() -> tuple[bytes, bytes]:
     priv = Ed25519PrivateKey.generate()
     pub = priv.public_key().public_bytes_raw()
@@ -252,6 +265,51 @@ def test_webhook_answer_failure_logged_not_swallowed(monkeypatch, caplog):
     )
 
 
+def test_webhook_malformed_json_body_rejected():
+    """Signature-valid but non-JSON body must 400, not crash with 500."""
+    priv, pub = _keypair()
+    app.state.settings = Settings(
+        telnyx_webhook_public_key=base64.b64encode(pub).decode(),
+        public_ws_url="wss://x/ws",
+    )
+    c = TestClient(app)
+    body = b"this is not json {"
+    ts = int(time.time())
+    sig = _sign(priv, ts, body)
+    r = c.post(
+        "/telnyx/webhook",
+        content=body,
+        headers={
+            "telnyx-signature-ed25519": sig,
+            "telnyx-timestamp": str(ts),
+        },
+    )
+    assert r.status_code == 400
+
+
+def test_webhook_non_dict_json_shapes_safe():
+    """JSON arrays/scalars and nested non-dicts must not crash the handler."""
+    priv, pub = _keypair()
+    app.state.settings = Settings(
+        telnyx_webhook_public_key=base64.b64encode(pub).decode(),
+        public_ws_url="wss://x/ws",
+    )
+    c = TestClient(app)
+    for shape in ([1, 2, 3], "just a string", {"data": "not-a-dict"}, {"data": {"payload": "x"}}):
+        body = json.dumps(shape).encode()
+        ts = int(time.time())
+        sig = _sign(priv, ts, body)
+        r = c.post(
+            "/telnyx/webhook",
+            content=body,
+            headers={
+                "telnyx-signature-ed25519": sig,
+                "telnyx-timestamp": str(ts),
+            },
+        )
+        assert r.status_code == 200
+
+
 def test_app_router_uses_configured_stub_mode():
     from callmind.config import Settings
     from callmind.gateway.app import app
@@ -321,3 +379,33 @@ def test_app_passes_configured_embedding_batch_size():
         )
         with contextlib.suppress(Exception):
             pass  # cleanup unused; lifespan already configured app.state
+
+def test_webhook_replay_suppressed():
+    """A captured signed webhook replayed within the tolerance window must not
+    trigger a second answer_with_stream (telephony cost abuse)."""
+    priv, pub = _keypair()
+    c = _boot(public_key=pub)
+    body = json.dumps(_payload()).encode()
+    ts = int(time.time())
+    sig = _sign(priv, ts, body)
+    headers = {"telnyx-signature-ed25519": sig, "telnyx-timestamp": str(ts)}
+    r1 = c.post("/telnyx/webhook", content=body, headers=headers)
+    r2 = c.post("/telnyx/webhook", content=body, headers=headers)
+    assert r1.status_code == 200
+    assert r2.status_code == 200  # ack'd, but NOT re-processed
+    assert len(app.state.telnyx.calls) == 1
+
+
+def test_webhook_different_event_not_suppressed():
+    priv, pub = _keypair()
+    c = _boot(public_key=pub)
+    ts = int(time.time())
+    b1 = json.dumps(_payload()).encode()
+    p2 = _payload()
+    p2["data"]["payload"]["call_control_id"] = "v2:CC-AUTH-2"
+    b2 = json.dumps(p2).encode()
+    h1 = {"telnyx-signature-ed25519": _sign(priv, ts, b1), "telnyx-timestamp": str(ts)}
+    h2 = {"telnyx-signature-ed25519": _sign(priv, ts, b2), "telnyx-timestamp": str(ts)}
+    c.post("/telnyx/webhook", content=b1, headers=h1)
+    c.post("/telnyx/webhook", content=b2, headers=h2)
+    assert len(app.state.telnyx.calls) == 2

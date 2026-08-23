@@ -99,12 +99,15 @@ class ToolRouter:
         *,
         call_id: str,
         business_id: str,
+        caller_phone: str | None = None,
     ) -> ToolResult | None:
         tool = self._tools.get(intent)
         if tool is None:
             log.debug("no tool for intent=%s", intent)
             return None
-        return await tool.run(params, call_id=call_id, business_id=business_id)
+        return await tool.run(
+            params, call_id=call_id, business_id=business_id, caller_phone=caller_phone
+        )
 
     def extract_params(self, intent: str, user_text: str) -> dict:
         if intent == "booking":

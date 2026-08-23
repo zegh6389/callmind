@@ -208,3 +208,57 @@ def test_telnyx_media_trailing_garbage_rejected():
         "stream_id": "ST-9",
     })
     assert adapter.parse(msg) is None
+
+
+def test_telnyx_media_non_numeric_chunk_seq_does_not_crash():
+    adapter = TelnyxAdapter()
+    adapter.parse(_telnyx_start_msg())
+    payload = base64.b64encode(b"\xff" * 160).decode()
+    msg = json.dumps({
+        "event": "media",
+        "media": {"track": "inbound", "chunk": "not-a-number", "payload": payload},
+        "stream_id": "ST-9",
+    })
+    event = adapter.parse(msg)
+    assert isinstance(event, MediaChunk)
+    assert event.seq is None
+
+
+def test_twilio_media_non_numeric_chunk_seq_does_not_crash():
+    adapter = TwilioAdapter()
+    adapter.parse(_twilio_start_msg())
+    payload = base64.b64encode(b"\xff" * 160).decode()
+    msg = json.dumps({
+        "event": "media",
+        "streamSid": "MZ123",
+        "media": {"track": "inbound", "chunk": "oops", "payload": payload},
+    })
+    event = adapter.parse(msg)
+    assert isinstance(event, MediaChunk)
+    assert event.seq is None
+
+
+def test_telnyx_api_rejects_malformed_call_control_id(monkeypatch):
+    import asyncio
+
+    from callmind.telephony.client import TelnyxAPI
+
+    api = TelnyxAPI(api_key="k")
+    calls: list[str] = []
+
+    class _StubClient:
+        async def post(self, url, json=None):
+            calls.append(url)
+
+            class R:
+                status_code = 200
+                text = ""
+
+            return R()
+
+    monkeypatch.setattr(api, "_client", _StubClient())
+    for bad in ("../v2/calls", "abc/def", "", "id with space", "a?b=1"):
+        asyncio.run(api.answer_with_stream(bad, "wss://x/ws"))
+    assert calls == []  # nothing hit the network
+    asyncio.run(api.answer_with_stream("v2:BB-1", "wss://x/ws"))
+    assert calls == ["/v2/calls/v2:BB-1/actions/answer"]

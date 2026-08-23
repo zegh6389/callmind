@@ -58,6 +58,9 @@ class MinimaxTTS:
     async def synthesize_stream(self, text: str) -> AsyncIterator[bytes]:
         if not text.strip():
             return
+        n_chunks = 0
+        n_bytes = 0
+        accumulated = bytearray()  # for detecting the final-chunk full repeat
         async with self._client.stream("POST", self.endpoint, json=self._payload(text)) as resp:
             if resp.status_code != 200:
                 body = await resp.aread()
@@ -79,15 +82,33 @@ class MinimaxTTS:
                 if base_resp and base_resp.get("status_code", 0) != 0:
                     raise RuntimeError(f"MiniMax TTS error: {base_resp}")
                 audio_hex = (obj.get("data") or {}).get("audio")
-                if audio_hex:
-                    yield bytes.fromhex(audio_hex)
                 status = (obj.get("data") or {}).get("status")
+                if audio_hex:
+                    pcm = bytes.fromhex(audio_hex)
+                    # MiniMax t2a_v2 quirk: the final status=2 chunk can
+                    # re-send the ENTIRE audio again. Playing it makes every
+                    # sentence repeat twice. Drop exact full repeats.
+                    if status in (2, "2") and accumulated and bytes(accumulated) == pcm:
+                        log.info("TTS dropped duplicate final chunk (%d bytes)", len(pcm))
+                    else:
+                        accumulated.extend(pcm)
+                        n_chunks += 1
+                        n_bytes += len(pcm)
+                        yield pcm
                 # CR-3-3: MiniMax t2a_v2 streams the integer status code
                 # `2` for completed. The previous check only accepted the
                 # string forms ("finished"/"done"/"complete") and would
                 # never break on the canonical end-of-stream signal.
                 if status in ("finished", "done", "complete", 2, "2"):
                     break
+        log.info(
+            "TTS done text=%r chunks=%d bytes=%d (~%.1fs @%dHz)",
+            text[:40],
+            n_chunks,
+            n_bytes,
+            n_bytes / 2 / self.sample_rate,
+            self.sample_rate,
+        )
 
     async def close(self) -> None:
         await self._client.aclose()

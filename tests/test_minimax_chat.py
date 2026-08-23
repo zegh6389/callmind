@@ -27,6 +27,8 @@ def settings(tmp_path):
         vad_preroll_frames=3,
         vad_end_frames=2,
         vad_start_frames=1,
+        utterance_grace_ms=0,  # tests drive turns synchronously
+        echo_gate_ms=0,  # tests exercise audio paths directly
         greeting="",
     )
 

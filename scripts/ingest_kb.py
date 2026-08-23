@@ -57,7 +57,9 @@ async def run(business_id: str, path: Path, source: str, batch_size: int) -> Non
         await emb.close()
 
     store.add(chunks, vectors, source=source or path.name)
-    store.save()
+    # save_atomic publishes a fresh snapshot + pointer swap; legacy save()
+    # would rewrite the LIVE snapshot dir in place while calls read it.
+    store.save_atomic()
     log.info("saved index with %d chunks at %s", len(store._chunks), store.dir)
 
 

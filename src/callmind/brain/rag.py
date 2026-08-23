@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import tempfile
 from pathlib import Path
 
@@ -107,6 +108,27 @@ class VectorStore:
     def _snapshot_dir(self, generation: int) -> Path:
         return self.dir / f"snapshot-{generation:06d}"
 
+    def _prune_old_snapshots(self, keep: int = 2) -> None:
+        """Drop snapshot dirs beyond the `keep` most recent generations.
+
+        Readers resolve 'current' then load files immediately, so keeping
+        the previous generation gives in-flight readers a grace window.
+        Best-effort: prune failures never break the publish path.
+        """
+        cutoff = self._generation - keep
+        if cutoff <= 0:
+            return
+        for snap in self.dir.glob("snapshot-*"):
+            try:
+                gen = int(snap.name.split("-")[1])
+            except (IndexError, ValueError):
+                continue
+            if gen <= cutoff:
+                try:
+                    shutil.rmtree(snap)
+                except OSError:
+                    log.warning("failed to prune stale snapshot %s", snap, exc_info=True)
+
     def _next_generation(self) -> int:
         # monotonic — we never reuse a snapshot directory.
         return self._generation + 1
@@ -170,6 +192,7 @@ class VectorStore:
         # new one (also fully consistent). No partial state.
         self._save_atomic_current(next_gen)
         self._generation = next_gen
+        self._prune_old_snapshots()
 
     def clear_atomic(self) -> None:
         """Atomically mark the store as empty.
@@ -186,6 +209,7 @@ class VectorStore:
         idx.write_text("[]", encoding="utf-8")
         self._save_atomic_current(next_gen)
         self._generation = next_gen
+        self._prune_old_snapshots()
         # Clear in-memory state so is_empty() matches what's on disk.
         self._chunks = []
         self._vectors = None
