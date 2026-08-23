@@ -211,13 +211,19 @@ async def ws_call(ws: WebSocket) -> None:
             return
 
     # Concurrency cap so one client can't spawn unlimited paid sessions.
+    # Reserve the slot BEFORE the first await (ws.accept yields) so two
+    # simultaneous connections can't both pass the check.
     if _active_sessions >= settings.ws_max_concurrent_sessions:
         await ws.close(code=4429)
         log.warning("rejected /ws/call: concurrent session limit reached (%d)", settings.ws_max_concurrent_sessions)
         return
-
-    await ws.accept()
     _active_sessions += 1
+
+    try:
+        await ws.accept()
+    except Exception:
+        _active_sessions -= 1
+        raise
     try:
         session = CallSession(
             ws=ws,

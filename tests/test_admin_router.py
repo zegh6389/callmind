@@ -266,7 +266,7 @@ def test_sessions_negative_limit_clamped(client):
     r = client.get("/admin/sessions", headers=TOKEN, params={"limit": -1})
     assert r.status_code == 200
     # Clamped to >=1, not "all rows unlimited" — and never an error.
-    assert isinstance(r.json()["sessions"], list)
+    assert len(r.json()["sessions"]) == 1
     r = client.get("/admin/sessions", headers=TOKEN, params={"limit": 2})
     assert len(r.json()["sessions"]) <= 2
 

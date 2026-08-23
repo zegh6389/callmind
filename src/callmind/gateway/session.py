@@ -48,6 +48,10 @@ ESCALATION_TEXT = (
 _SENTENCE_SPLIT = re.compile(r"(?<=[.!?])\s+")
 
 
+class _SessionDone(Exception):
+    """Internal: receive loop should stop (disconnect or CallStop)."""
+
+
 def split_sentences(text: str, max_len: int = 180) -> tuple[list[str], str]:
     parts = _SENTENCE_SPLIT.split(text)
     if len(parts) == 1:
@@ -113,6 +117,7 @@ class CallSession:
         self._cancel = asyncio.Event()
         self._response_task: asyncio.Task | None = None
         self._sender_task: asyncio.Task | None = None
+        self._stt_tasks: set[asyncio.Task] = set()
         self._seq = 0
         self._greeting_sent = False
 
@@ -121,15 +126,50 @@ class CallSession:
         if start := self.adapter.start_message():
             await self.ws.send_json(start)
         try:
-            # Idle watchdog: if no frame arrives (Telnyx never sent CallStop,
-            # network partition), tear the session down instead of leaking it.
-            await asyncio.wait_for(
-                self._receive_loop(), timeout=self.settings.session_idle_timeout_seconds
-            )
-        except TimeoutError:
-            log.warning("session id=%s idle timeout (%ds) — closing", self.call_id, self.settings.session_idle_timeout_seconds)
+            # Idle watchdog: timeout applies to EACH receive, so a healthy
+            # call that keeps streaming frames lives indefinitely, but a
+            # silent connection (Telnyx never sent CallStop) is reaped.
+            while True:
+                try:
+                    await asyncio.wait_for(
+                        self._receive_one(), timeout=self.settings.session_idle_timeout_seconds
+                    )
+                except TimeoutError:
+                    log.warning(
+                        "session id=%s idle timeout (%ds since last frame) — closing",
+                        self.call_id, self.settings.session_idle_timeout_seconds,
+                    )
+                    return
+                except _SessionDone:
+                    return
         finally:
             await self.close()
+
+    async def _receive_one(self) -> None:
+        raw = await self.ws.receive()
+        if raw["type"] == "websocket.disconnect":
+            raise _SessionDone
+        message = raw.get("text") if raw.get("text") is not None else raw.get("bytes")
+        if message is None:
+            return
+        event = self.adapter.parse(message)
+        if isinstance(event, CallStart):
+            self.call_id = event.call_id or self.call_id
+            self.from_number = event.from_number
+            self._resolve_business()
+            self.memory.start_conversation(self.call_id, self.settings.business_id, self.from_number)
+            self._seed_history()
+            if not self._greeting_sent:
+                self._greeting_sent = True
+                greeting = self.business_greeting or self.settings.greeting
+                if greeting:
+                    self._start_response_text(greeting)
+            log.info("call started id=%s from=%s", self.call_id, self.from_number)
+        elif isinstance(event, MediaChunk):
+            self._on_audio(event.payload)
+        elif isinstance(event, CallStop):
+            log.info("call stopped id=%s", self.call_id)
+            raise _SessionDone
 
     @property
     def business_greeting(self) -> str:
@@ -207,7 +247,24 @@ class CallSession:
             vad_event = self._vad.process_frame(frame)
 
             if self._vad.in_speech:
+                # Bounded tail: keep only the last max_utterance_seconds of
+                # frames so runaway speech can't grow memory without limit.
                 self._speech_chunks.append(frame)
+                max_samples = int(self.settings.max_utterance_seconds * TELEPHONY_RATE)
+                total = sum(len(c) for c in self._speech_chunks)
+                if total > max_samples:
+                    overflow = total - max_samples
+                    trimmed: list[np.ndarray] = []
+                    for c in self._speech_chunks:
+                        if overflow <= 0:
+                            trimmed.append(c)
+                            continue
+                        if len(c) <= overflow:
+                            overflow -= len(c)
+                        else:
+                            trimmed.append(c[overflow:])
+                            overflow = 0
+                    self._speech_chunks = trimmed
             else:
                 self._preroll.append(frame)
 
@@ -252,8 +309,15 @@ class CallSession:
             log.warning("session id=%s kept last %.1fs of oversized utterance", self.call_id, self.settings.max_utterance_seconds)
         # Merge with audio from a moment ago: a pause mid-speaking-turn must
         # produce ONE turn, not a second reply at the trailing fragment.
+        # Cap applies after merging so repeated grace-window fragments can't
+        # accumulate past max_utterance_seconds either.
         if self._pending_utterance is not None:
-            utterance16k = np.concatenate([self._pending_utterance, utterance16k])
+            merged = np.concatenate([self._pending_utterance, utterance16k])
+            max_samples16k = int(self.settings.max_utterance_seconds * STT_RATE)
+            if len(merged) > max_samples16k:
+                merged = merged[-max_samples16k:]
+                truncated = True
+            utterance16k = merged
         self._pending_utterance = utterance16k
         grace_s = self.settings.utterance_grace_ms / 1000.0
         if grace_s <= 0:
@@ -284,9 +348,16 @@ class CallSession:
 
     async def _respond_audio(self, pcm16k: np.ndarray) -> None:
         t0 = time.perf_counter()
+        # Shield the transcription so a timeout doesn't cancel the wrapper and
+        # release the STT lock while to_thread inference still runs on the
+        # shared Whisper model. The task is retained until the worker exits;
+        # its final exception (if any) is consumed in the done callback.
+        stt_task: asyncio.Task = asyncio.ensure_future(self.stt.transcribe(pcm16k))
+        self._stt_tasks.add(stt_task)
+        stt_task.add_done_callback(self._on_stt_done)
         try:
             text = await asyncio.wait_for(
-                self.stt.transcribe(pcm16k), timeout=self.settings.stt_timeout_seconds
+                asyncio.shield(stt_task), timeout=self.settings.stt_timeout_seconds
             )
         except TimeoutError:
             log.error("session id=%s STT timed out after %.0fs", self.call_id, self.settings.stt_timeout_seconds)
@@ -300,6 +371,14 @@ class CallSession:
         self.history.append(("user", text))
         self.memory.append_message(self.call_id, "user", text)
         await self._handle_turn(text)
+
+    def _on_stt_done(self, task: asyncio.Task) -> None:
+        self._stt_tasks.discard(task)
+        if task.cancelled():
+            return
+        exc = task.exception()
+        if exc is not None:
+            log.error("session id=%s STT worker failed: %s", self.call_id, exc)
 
     async def _handle_turn(self, user_text: str) -> None:
         try:

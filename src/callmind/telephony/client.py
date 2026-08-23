@@ -30,8 +30,8 @@ class TelnyxAPI:
         # call_control_id is interpolated into the URL path; reject anything
         # that isn't a plain token so webhook input can't steer requests
         # to other API paths.
-        if not call_control_id or not re.fullmatch(r"[A-Za-z0-9:_\-+.]+", call_control_id):
-            log.error("answer_with_stream: rejecting malformed call_control_id %r", call_control_id[:50])
+        if not isinstance(call_control_id, str) or not call_control_id or not re.fullmatch(r"[A-Za-z0-9:_\-+.]+", call_control_id):
+            log.error("answer_with_stream: rejecting malformed call_control_id %r", str(call_control_id)[:50])
             return
         resp = await self._client.post(
             f"/v2/calls/{call_control_id}/actions/answer",
