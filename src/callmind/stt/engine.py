@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 
 import numpy as np
 
@@ -55,6 +56,7 @@ class WhisperSTT:
         self.load()
         audio = pcm16_to_float32(pcm16k)
         language = self.language or None
+        t0 = time.perf_counter()
         segments, _info = self._model.transcribe(
             audio,
             language=language,
@@ -62,7 +64,30 @@ class WhisperSTT:
             vad_filter=False,
             condition_on_previous_text=False,
         )
-        return " ".join(seg.text.strip() for seg in segments).strip()
+        text = " ".join(seg.text.strip() for seg in segments).strip()
+        log.info(
+            "transcribe model=%.2fs audio=%.2fs",
+            time.perf_counter() - t0,
+            len(pcm16k) / 16000,
+        )
+        return text
+
+    def warmup(self) -> None:
+        """One silent transcription so CUDA kernels JIT before the first real
+        utterance — otherwise the caller eats a multi-second first-turn delay."""
+        self.load()
+        t0 = time.perf_counter()
+        try:
+            segments, _ = self._model.transcribe(
+                np.zeros(16000, dtype=np.float32),
+                language=self.language or None,
+                beam_size=1,
+                condition_on_previous_text=False,
+            )
+            list(segments)
+        except Exception:
+            log.warning("STT warmup failed", exc_info=True)
+        log.info("STT warmup done in %.1fs", time.perf_counter() - t0)
 
     async def transcribe(self, pcm16k: np.ndarray) -> str:
         async with self._lock:

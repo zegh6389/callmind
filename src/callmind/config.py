@@ -31,6 +31,13 @@ class Settings(BaseSettings):
     vad_end_frames: int = 25
     vad_min_speech_ms: int = 200
     vad_preroll_frames: int = 15
+    # After speech ends, wait this long before responding so mid-sentence
+    # pauses merge into one turn. 0 disables (respond immediately).
+    utterance_grace_ms: int = 400
+    # Ignore inbound audio while agent output is queued/playing plus this
+    # tail. Without it the line echoes our own voice back, VAD fires on it,
+    # and the agent converses with itself. 0 disables (barge-in enabled).
+    echo_gate_ms: int = 500
 
     llm_api_key: str = ""
     llm_base_url: str = "https://api.minimax.io/v1"
@@ -70,6 +77,16 @@ class Settings(BaseSettings):
     admin_token: str = ""
 
     tool_stub_mode: bool = False
+
+    # Media socket auth: when set, /ws/call requires ?token=<ws_auth_token>
+    # (or Authorization: Bearer). Empty disables auth (dev only).
+    ws_auth_token: str = ""
+    ws_max_concurrent_sessions: int = 5
+    # Hard cap on one continuous utterance fed to STT (memory bound).
+    max_utterance_seconds: float = 30.0
+    stt_timeout_seconds: float = 20.0
+    # Kill sessions that go silent this long (Telnyx never sent CallStop).
+    session_idle_timeout_seconds: int = 300
 
     data_dir: str = ""
 

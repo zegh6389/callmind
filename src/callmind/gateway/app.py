@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
+import hmac
 import json
 import logging
 import time
@@ -43,6 +44,8 @@ async def lifespan(app: FastAPI):
         language=settings.stt_language,
     )
     await asyncio.to_thread(stt.load)
+    # JIT CUDA kernels now, not on the caller's first word.
+    await asyncio.to_thread(stt.warmup)
 
     llm = MinimaxChat(
         api_key=settings.llm_api_key,
@@ -97,6 +100,9 @@ app = FastAPI(title="CallMind Voice Gateway", lifespan=lifespan)
 
 # Strong references to fire-and-forget background tasks (see webhook handler).
 _BACKGROUND_TASKS: set[asyncio.Task] = set()
+
+# Concurrent /ws/call session counter (cap enforced in ws_call).
+_active_sessions: int = 0
 
 
 @app.get("/health")
@@ -187,17 +193,43 @@ async def telnyx_webhook(request: Request) -> dict:
 
 @app.websocket("/ws/call")
 async def ws_call(ws: WebSocket) -> None:
-    await ws.accept()
+    global _active_sessions
     st = app.state
-    session = CallSession(
-        ws=ws,
-        adapter=create_adapter(st.settings),
-        settings=st.settings,
-        stt=st.stt,
-        llm=st.llm,
-        tts=st.tts,
-        embeddings=st.embeddings,
-        tool_router=st.tool_router,
-        business_store=st.business_store,
-    )
-    await session.run()
+    settings = st.settings
+
+    # Auth: token via query param or Bearer header. Empty config = dev mode.
+    expected_token = settings.ws_auth_token
+    if expected_token:
+        provided = ws.query_params.get("token", "")
+        if not provided:
+            auth_header = ws.headers.get("authorization", "")
+            if auth_header.lower().startswith("bearer "):
+                provided = auth_header[7:].strip()
+        if not hmac.compare_digest(provided.encode(), expected_token.encode()):
+            await ws.close(code=4401)
+            log.warning("rejected /ws/call: bad or missing token")
+            return
+
+    # Concurrency cap so one client can't spawn unlimited paid sessions.
+    if _active_sessions >= settings.ws_max_concurrent_sessions:
+        await ws.close(code=4429)
+        log.warning("rejected /ws/call: concurrent session limit reached (%d)", settings.ws_max_concurrent_sessions)
+        return
+
+    await ws.accept()
+    _active_sessions += 1
+    try:
+        session = CallSession(
+            ws=ws,
+            adapter=create_adapter(settings),
+            settings=settings,
+            stt=st.stt,
+            llm=st.llm,
+            tts=st.tts,
+            embeddings=st.embeddings,
+            tool_router=st.tool_router,
+            business_store=st.business_store,
+        )
+        await session.run()
+    finally:
+        _active_sessions -= 1

@@ -23,32 +23,38 @@ def router():
 
 
 def test_booking_valid(booking):
+    from datetime import datetime, timedelta
+
+    future = (datetime.now(UTC).date() + timedelta(days=7)).isoformat()
     res = await_(
         booking.run,
         {
             "title": "Doctor visit",
-            "date": "2026-08-15",
+            "date": future,
             "time": "14:00",
             "caller_name": "Alice",
         },
     )
     assert res.success is True
     assert "Doctor visit" in res.summary
-    assert "2026-08-15" in res.summary
+    assert future in res.summary
     assert res.data["event_id"]
 
 
 def test_booking_missing_required_field(booking):
+    from datetime import datetime, timedelta
+
+    future = (datetime.now(UTC).date() + timedelta(days=7)).isoformat()
     res = await_(
         booking.run,
-        {"title": "Visit", "date": "2026-08-15"},
+        {"title": "Visit", "date": future},
     )
     assert res.success is False
     assert "time" in res.error.lower() or "missing" in res.error.lower()
 
 
 def test_booking_invalid_date_format(booking):
-    res = await_(booking.run, {"title": "X", "date": "15/08/2026", "time": "14:00", "caller_name": "A"})
+    res = await_(booking.run, {"title": "X", "date": "15/08/2030", "time": "14:00", "caller_name": "A"})
     assert res.success is False
 
 
