@@ -502,6 +502,9 @@ class CallSession:
                 # Drain ALL parked audio as one merged utterance: answering
                 # each fragment separately makes the agent repeat itself.
                 parked = np.concatenate([self._parked.popleft() for _ in range(len(self._parked))])
+                max_samples = int(self.settings.max_utterance_seconds * STT_RATE)
+                if len(parked) > max_samples:
+                    parked = parked[-max_samples:]
                 await self._respond_audio(parked)
 
     def _messages(self, user_text: str, rag_context: str | None) -> list[dict[str, str]]:
@@ -615,6 +618,11 @@ class CallSession:
             self._sender_task.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await self._sender_task
+        # Retained STT tasks (timed-out transcriptions still holding the
+        # shared model lock) must finish before the app releases WhisperSTT.
+        if self._stt_tasks:
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await asyncio.gather(*list(self._stt_tasks), return_exceptions=True)
         try:
             await self.ws.close()
         except Exception:
