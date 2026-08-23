@@ -361,16 +361,41 @@ class CallSession:
             )
         except TimeoutError:
             log.error("session id=%s STT timed out after %.0fs", self.call_id, self.settings.stt_timeout_seconds)
+            await self._drain_parked()
             return
         except Exception:
             log.exception("session id=%s STT failed", self.call_id)
+            await self._drain_parked()
             return
         if not text:
+            await self._drain_parked()
             return
         log.info("session id=%s STT %.0fms: %s", self.call_id, (time.perf_counter() - t0) * 1000, text)
         self.history.append(("user", text))
         self.memory.append_message(self.call_id, "user", text)
-        await self._handle_turn(text)
+        try:
+            await self._handle_turn(text)
+        finally:
+            await self._drain_parked()
+
+    async def _drain_parked(self) -> None:
+        """Process queued utterances after any response exit path. Guarded so
+        only the outermost response task drains (nested calls just return)."""
+        if (
+            self._cancel.is_set()
+            or not self._parked
+            or self._response_task is not None
+            and self._response_task is not asyncio.current_task()
+            and not self._response_task.done()
+        ):
+            return
+        if self._response_task is not asyncio.current_task():
+            return
+        parked = np.concatenate([self._parked.popleft() for _ in range(len(self._parked))])
+        max_samples = int(self.settings.max_utterance_seconds * STT_RATE)
+        if len(parked) > max_samples:
+            parked = parked[-max_samples:]
+        await self._respond_audio(parked)
 
     def _on_stt_done(self, task: asyncio.Task) -> None:
         self._stt_tasks.discard(task)
@@ -620,9 +645,14 @@ class CallSession:
                 await self._sender_task
         # Retained STT tasks (timed-out transcriptions still holding the
         # shared model lock) must finish before the app releases WhisperSTT.
+        # Bounded wait: shield() lets a task outlive stt_timeout_seconds, so
+        # give it one extra timeout window at most — never block close().
         if self._stt_tasks:
             with contextlib.suppress(asyncio.CancelledError, Exception):
-                await asyncio.gather(*list(self._stt_tasks), return_exceptions=True)
+                await asyncio.wait_for(
+                    asyncio.gather(*list(self._stt_tasks), return_exceptions=True),
+                    timeout=self.settings.stt_timeout_seconds + 5.0,
+                )
         try:
             await self.ws.close()
         except Exception:
