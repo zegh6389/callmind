@@ -34,5 +34,11 @@ class Tool(ABC):
         *,
         call_id: str,
         business_id: str,
+        caller_phone: str | None = None,
     ) -> ToolResult:
-        """Execute the tool. Must not raise; return ToolResult on failure."""
+        """Execute the tool. Must not raise; return ToolResult on failure.
+
+        caller_phone is the VERIFIED caller identity from the telephony
+        provider (may be None). Tools must never trust phone numbers or
+        identifiers extracted from spoken text for authorization decisions.
+        """

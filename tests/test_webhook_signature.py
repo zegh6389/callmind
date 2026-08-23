@@ -30,6 +30,19 @@ class FakeTelnyx:
         pass
 
 
+import pytest
+
+
+@pytest.fixture(autouse=True)
+def _clear_webhook_cache():
+    """Each test gets a clean replay cache (tests share the app/module)."""
+    from callmind.gateway.app import _WEBHOOK_SEEN
+
+    _WEBHOOK_SEEN.clear()
+    yield
+    _WEBHOOK_SEEN.clear()
+
+
 def _keypair() -> tuple[bytes, bytes]:
     priv = Ed25519PrivateKey.generate()
     pub = priv.public_key().public_bytes_raw()
@@ -366,3 +379,33 @@ def test_app_passes_configured_embedding_batch_size():
         )
         with contextlib.suppress(Exception):
             pass  # cleanup unused; lifespan already configured app.state
+
+def test_webhook_replay_suppressed():
+    """A captured signed webhook replayed within the tolerance window must not
+    trigger a second answer_with_stream (telephony cost abuse)."""
+    priv, pub = _keypair()
+    c = _boot(public_key=pub)
+    body = json.dumps(_payload()).encode()
+    ts = int(time.time())
+    sig = _sign(priv, ts, body)
+    headers = {"telnyx-signature-ed25519": sig, "telnyx-timestamp": str(ts)}
+    r1 = c.post("/telnyx/webhook", content=body, headers=headers)
+    r2 = c.post("/telnyx/webhook", content=body, headers=headers)
+    assert r1.status_code == 200
+    assert r2.status_code == 200  # ack'd, but NOT re-processed
+    assert len(app.state.telnyx.calls) == 1
+
+
+def test_webhook_different_event_not_suppressed():
+    priv, pub = _keypair()
+    c = _boot(public_key=pub)
+    ts = int(time.time())
+    b1 = json.dumps(_payload()).encode()
+    p2 = _payload()
+    p2["data"]["payload"]["call_control_id"] = "v2:CC-AUTH-2"
+    b2 = json.dumps(p2).encode()
+    h1 = {"telnyx-signature-ed25519": _sign(priv, ts, b1), "telnyx-timestamp": str(ts)}
+    h2 = {"telnyx-signature-ed25519": _sign(priv, ts, b2), "telnyx-timestamp": str(ts)}
+    c.post("/telnyx/webhook", content=b1, headers=h1)
+    c.post("/telnyx/webhook", content=b2, headers=h2)
+    assert len(app.state.telnyx.calls) == 2

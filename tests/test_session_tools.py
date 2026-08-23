@@ -1070,11 +1070,11 @@ def test_tool_result_codes_set_correctly():
         booking = BookingTool()
         account = AccountTool(stub_mode=False)
         a = await booking.run({}, call_id="c", business_id="b")
-        b = await account.run({"caller_phone": "5551234567"}, call_id="c", business_id="b")
-        c = await account.run({}, call_id="c", business_id="b")
+        b = await account.run({}, call_id="c", business_id="b", caller_phone="5551234567")
+        c = await account.run({}, call_id="c", business_id="b")  # no verified identity
         return a, b, c
 
     a, b, c = asyncio.run(go())
     assert a.success is False and a.code == "missing_params"
     assert b.success is False and b.code == "not_configured"
-    assert c.success is False and c.code == "missing_params"
+    assert c.success is False and c.code == "unverified_caller"

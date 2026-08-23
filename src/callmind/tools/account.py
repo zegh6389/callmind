@@ -21,14 +21,19 @@ class AccountTool(Tool):
         *,
         call_id: str,
         business_id: str,
+        caller_phone: str | None = None,
     ) -> ToolResult:
-        phone = str(params.get("caller_phone") or params.get("account_id") or "").strip()
+        # Identity binding (IDOR guard): the account number must come from
+        # the VERIFIED caller identity (Telnyx from-number), never from what
+        # the caller merely says. Spoken numbers are unauthenticated input —
+        # trusting them would let anyone probe arbitrary accounts by phone.
+        phone = (caller_phone or "").strip()
         if not phone:
             return ToolResult(
                 success=False,
                 summary="",
-                error="missing caller_phone or account_id",
-                code="missing_params",
+                error="no verified caller identity; refusing spoken-number lookup",
+                code="unverified_caller",
             )
         if not self.stub_mode:
             return ToolResult(

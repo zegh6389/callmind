@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
+import hashlib
 import hmac
 import json
 import logging
@@ -104,6 +105,23 @@ _BACKGROUND_TASKS: set[asyncio.Task] = set()
 # Concurrent /ws/call session counter (cap enforced in ws_call).
 _active_sessions: int = 0
 
+# Webhook replay cache: signatures are valid for a tolerance window, so a
+# captured request can be replayed inside it. Dedupe on ts|body hash.
+_WEBHOOK_SEEN: dict[str, float] = {}
+_WEBHOOK_TTL_SECONDS = 2 * 3600
+
+
+def _webhook_seen_before(body: bytes, ts_str: str) -> bool:
+    key = hashlib.sha256(f"{ts_str}|".encode() + body).hexdigest()
+    now = time.time()
+    # Purge expired entries (cheap: dict stays tiny under normal traffic).
+    for k in [k for k, t in _WEBHOOK_SEEN.items() if now - t > _WEBHOOK_TTL_SECONDS]:
+        _WEBHOOK_SEEN.pop(k, None)
+    if key in _WEBHOOK_SEEN:
+        return True
+    _WEBHOOK_SEEN[key] = now
+    return False
+
 
 @app.get("/health")
 async def health() -> dict:
@@ -153,6 +171,12 @@ async def telnyx_webhook(request: Request) -> dict:
     if not _verify_telnyx_signature(body, sig, ts, public_key, settings.telnyx_webhook_tolerance_seconds):
         log.warning("rejected telnyx webhook: bad or missing signature")
         raise HTTPException(401, "invalid webhook signature")
+
+    # Replay guard: Telnyx retries on timeout; a captured signed webhook is
+    # also replayable within the tolerance window. Dedupe on ts|body hash.
+    if _webhook_seen_before(body, ts):
+        log.info("telnyx webhook replay suppressed (already processed)")
+        return {"status": "ok"}
 
     try:
         event = json.loads(body)
