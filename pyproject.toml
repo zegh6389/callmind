@@ -14,9 +14,11 @@ dependencies = [
     "faster-whisper>=1.2.1",
     "httpx>=0.28.1",
     "numpy>=2.5.1",
+    "ormsgpack>=1.10.0",
     "pydantic-settings>=2.14.2",
     "scipy>=1.18.0",
     "uvicorn[standard]>=0.52.1",
+    "websockets>=14.0",
 ]
 
 [project.scripts]

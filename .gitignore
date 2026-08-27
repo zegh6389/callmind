@@ -49,3 +49,8 @@ Thumbs.db
 # ngrok + tooling
 ngrok.yml
 callmind.db
+
+# local binaries + call audio (PII)
+cloudflared.exe
+recordings/
+smoke_tts.wav

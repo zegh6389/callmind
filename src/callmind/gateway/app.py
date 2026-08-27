@@ -21,10 +21,13 @@ from ..config import get_settings
 from ..llm.embeddings import MinimaxEmbeddings
 from ..llm.minimax import MinimaxChat
 from ..stt.engine import WhisperSTT
+from ..stt.fish import FishAudioSTT
 from ..telephony import create_adapter
 from ..telephony.client import TelnyxAPI
 from ..tools.router import ToolRouter
+from ..tts.fish_ws import FishLiveTTS
 from ..tts.minimax import MinimaxTTS
+from ..tts.openrouter import OpenRouterFishTTS
 from .session import CallSession
 
 log = logging.getLogger("callmind.gateway")
@@ -38,15 +41,24 @@ async def lifespan(app: FastAPI):
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
 
-    stt = WhisperSTT(
-        model_size=settings.stt_model_size,
-        device=settings.stt_device,
-        compute_type=settings.stt_compute_type,
-        language=settings.stt_language,
-    )
-    await asyncio.to_thread(stt.load)
-    # JIT CUDA kernels now, not on the caller's first word.
-    await asyncio.to_thread(stt.warmup)
+    if settings.stt_provider == "fish":
+        if not settings.fish_api_key:
+            raise RuntimeError("stt_provider=fish requires CALLMIND_FISH_API_KEY")
+        stt: WhisperSTT | FishAudioSTT = FishAudioSTT(
+            api_key=settings.fish_api_key,
+            base_url=settings.fish_base_url,
+            language=settings.stt_language,
+        )
+    else:
+        stt = WhisperSTT(
+            model_size=settings.stt_model_size,
+            device=settings.stt_device,
+            compute_type=settings.stt_compute_type,
+            language=settings.stt_language,
+        )
+        await asyncio.to_thread(stt.load)
+        # JIT CUDA kernels now, not on the caller's first word.
+        await asyncio.to_thread(stt.warmup)
 
     llm = MinimaxChat(
         api_key=settings.llm_api_key,
@@ -56,17 +68,41 @@ async def lifespan(app: FastAPI):
         max_tokens=settings.llm_max_tokens,
         temperature=settings.llm_temperature,
     )
-    tts = MinimaxTTS(
-        api_key=settings.tts_api_key or settings.llm_api_key,
-        base_url=settings.tts_base_url,
-        endpoint=settings.tts_endpoint,
-        model=settings.tts_model,
-        voice_id=settings.tts_voice_id,
-        sample_rate=settings.tts_sample_rate,
-        speed=settings.tts_speed,
-        volume=settings.tts_volume,
-        pitch=settings.tts_pitch,
-    )
+    if settings.tts_provider == "openrouter":
+        if not settings.or_api_key:
+            raise RuntimeError("tts_provider=openrouter requires CALLMIND_OR_API_KEY")
+        tts: OpenRouterFishTTS | MinimaxTTS | FishLiveTTS = OpenRouterFishTTS(
+            api_key=settings.or_api_key,
+            model=settings.or_tts_model,
+            base_url=settings.or_tts_base_url,
+            referer=settings.or_referer,
+            title=settings.or_title,
+        )
+    elif settings.tts_provider == "fish":
+        if not settings.fish_api_key:
+            raise RuntimeError("tts_provider=fish requires CALLMIND_FISH_API_KEY")
+        tts = FishLiveTTS(
+            api_key=settings.fish_api_key,
+            model=settings.fish_tts_model,
+            sample_rate=settings.tts_sample_rate,
+            latency=settings.fish_tts_latency,
+            reference_id=settings.fish_reference_id,
+            temperature=settings.fish_tts_temperature,
+            top_p=settings.fish_tts_top_p,
+            speed=settings.tts_speed,
+        )
+    else:
+        tts = MinimaxTTS(
+            api_key=settings.tts_api_key or settings.llm_api_key,
+            base_url=settings.tts_base_url,
+            endpoint=settings.tts_endpoint,
+            model=settings.tts_model,
+            voice_id=settings.tts_voice_id,
+            sample_rate=settings.tts_sample_rate,
+            speed=settings.tts_speed,
+            volume=settings.tts_volume,
+            pitch=settings.tts_pitch,
+        )
     embeddings = MinimaxEmbeddings(
         api_key=settings.llm_api_key,
         base_url=settings.llm_base_url,
@@ -88,7 +124,12 @@ async def lifespan(app: FastAPI):
     )
     app.state.business_store = BusinessStore(settings.memory_db_path)
     app.state.memory = MemoryStore(settings.memory_db_path)
-    log.info("gateway ready (provider=%s)", settings.telephony_provider)
+    log.info(
+        "gateway ready (telephony=%s stt=%s tts=%s)",
+        settings.telephony_provider,
+        settings.stt_provider,
+        settings.tts_provider,
+    )
     yield
     await llm.close()
     await tts.close()
