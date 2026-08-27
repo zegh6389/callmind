@@ -18,6 +18,7 @@ from ..audio.codec import (
     pcm16_to_mulaw,
     resample,
 )
+from ..audio.record import CallRecorder
 from ..audio.vad import EnergyVAD, VADEventType
 from ..brain import IntentChain, MemoryStore, VectorStore
 from ..config import Settings
@@ -98,6 +99,10 @@ class CallSession:
         self.business_store = business_store
         self._business: dict | None = None
         self._escalation_threshold = settings.escalation_confidence_threshold
+        # Dual-track WAV recording; re-keyed with real call id on start.
+        self._rec: CallRecorder | None = None
+        if getattr(settings, "record_calls", False):
+            self._rec = CallRecorder(settings.recordings_dir, "incoming")
 
         self.call_id = ""
         self.from_number: str | None = None
@@ -199,6 +204,8 @@ class CallSession:
             event = self.adapter.parse(message)
             if isinstance(event, CallStart):
                 self.call_id = event.call_id or self.call_id
+                if self.settings.record_calls:
+                    self._rec = CallRecorder(self.settings.recordings_dir, self.call_id)
                 self.from_number = event.from_number
                 self._resolve_business()
                 self.memory.start_conversation(self.call_id, self.settings.business_id, self.from_number)
@@ -238,6 +245,8 @@ class CallSession:
 
     def _on_audio(self, mulaw_bytes: bytes) -> None:
         pcm8k = mulaw_to_pcm16(mulaw_bytes)
+        if self._rec:
+            self._rec.caller(pcm8k)
         data = pcm8k.tobytes()
         if self._frame_leftover:
             data = self._frame_leftover + data
@@ -500,11 +509,61 @@ class CallSession:
             if skip_llm:
                 await self._speak_text(fixed_reply)
                 reply_parts.append(fixed_reply)
+            elif hasattr(self.tts, "synthesize_incremental"):
+                # True realtime path (Fish live WS): pipe LLM deltas into the
+                # TTS websocket as they arrive so speech starts before the
+                # reply finishes generating. An empty LLM stream gets ONE
+                # retry, then a spoken apology instead of dead air.
+                marks: dict[str, float] = {}
+                reply_spoken = False
+
+                def make_src():
+                    collected: list[str] = []
+
+                    async def token_src():
+                        t0 = time.perf_counter()
+                        got_first = False
+                        messages = self._messages(user_text, rag_context)
+                        async for delta in self.llm.stream_chat(messages):
+                            if not got_first:
+                                got_first = True
+                                marks["llm_ttft_ms"] = (
+                                    time.perf_counter() - t0
+                                ) * 1000.0
+                            if self._cancel.is_set():
+                                return
+                            collected.append(delta)
+                            yield delta
+                        marks["llm_chars"] = len("".join(collected).strip())
+
+                    return token_src()
+
+                for attempt in range(2):
+                    marks.pop("llm_chars", None)
+                    try:
+                        await self._speak_incremental(make_src(), marks)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        log.exception("incremental attempt %d failed", attempt + 1)
+                    if marks.get("llm_chars", 0) > 0 and not self._cancel.is_set():
+                        reply_spoken = True
+                        break
+                    log.warning(
+                        "empty LLM/TTS turn (attempt %d) id=%s",
+                        attempt + 1,
+                        self.call_id,
+                    )
+                    marks.clear()
+                if not reply_spoken:
+                    apology = "Sorry, could you say that again?"
+                    await self._speak_text(apology)
+                    reply_parts.append(apology)
             else:
-                # Buffer the full reply before sending to TTS so the caller
-                # hears one continuous utterance instead of multiple
-                # sentence-by-sentence TTS calls (which each carry their own
-                # leading silence padding and feel like separate replays).
+                # Buffered fallback (MiniMax/OpenRouter): buffer the full reply
+                # before TTS so the caller hears one continuous utterance —
+                # per-request TTS calls carry leading-silence padding that
+                # sounds like separate replays.
                 messages = self._messages(user_text, rag_context)
                 full_reply_parts: list[str] = []
                 async for delta in self.llm.stream_chat(messages):
@@ -572,26 +631,68 @@ class CallSession:
         messages.append({"role": "user", "content": f"{UNTRUSTED_OPEN}{safe_user}{UNTRUSTED_CLOSE}"})
         return messages
 
-    async def _speak_text(self, text: str) -> None:
+    async def _forward_pcm(self, pcm_iter) -> int:
+        """Resample TTS PCM to telephony mulaw and queue downlink frames.
+        Returns frame count; honors cancel/barge-in."""
+        n_frames = 0
+        async for pcm_bytes in pcm_iter:
+            if self._cancel.is_set():
+                return n_frames
+            samples = np.frombuffer(pcm_bytes, dtype=np.int16)
+            # OpenRouter/Fish backends declare their PCM rate per response
+            # (tts.sample_rate); MiniMax exposes the configured rate.
+            src_rate = int(
+                getattr(self.tts, "sample_rate", 0) or self.settings.tts_sample_rate
+            )
+            samples8k = resample(samples, src_rate, TELEPHONY_RATE)
+            if self._rec:
+                self._rec.agent(samples8k)
+            mulaw = pcm16_to_mulaw(samples8k)
+            for frame in chunk_bytes(mulaw, TELEPHONY_FRAME_BYTES):
+                if self._cancel.is_set():
+                    return n_frames
+                if self.state != "speaking":
+                    self.state = "speaking"
+                await self._send_queue.put(("media", frame))
+                n_frames += 1
+        return n_frames
+
+    async def _speak_incremental(self, token_src, marks=None) -> None:
+        """Realtime path: consume an async iterator of text deltas through a
+        TTS adapter exposing synthesize_incremental (Fish live WS)."""
+        t0 = time.perf_counter()
+        first_audio: float | None = None
+
+        async def tracked():
+            nonlocal first_audio
+            async for pcm in self.tts.synthesize_incremental(token_src):
+                if first_audio is None:
+                    first_audio = (time.perf_counter() - t0) * 1000.0
+                yield pcm
+
         n_frames = 0
         try:
-            async for pcm_bytes in self.tts.synthesize_stream(text):
-                if self._cancel.is_set():
-                    return
-                samples = np.frombuffer(pcm_bytes, dtype=np.int16)
-                samples8k = resample(samples, self.settings.tts_sample_rate, TELEPHONY_RATE)
-                mulaw = pcm16_to_mulaw(samples8k)
-                for frame in chunk_bytes(mulaw, TELEPHONY_FRAME_BYTES):
-                    if self._cancel.is_set():
-                        return
-                    if self.state != "speaking":
-                        self.state = "speaking"
-                    await self._send_queue.put(("media", frame))
-                    n_frames += 1
+            n_frames = await self._forward_pcm(tracked())
+        finally:
+            llm_ms = f"{marks.get('llm_ttft_ms', 0):.0f}" if marks else "-"
+            ttfa = f"{first_audio:.0f}" if first_audio is not None else "-"
+            total = (time.perf_counter() - t0) * 1000.0
+            log.info(
+                "turn latency: llm_ttft=%sms tts_first_audio=%sms audio=%.1fs total=%.0fms",
+                llm_ms,
+                ttfa,
+                n_frames * 0.02,
+                total,
+            )
+
+    async def _speak_text(self, text: str) -> None:
+        try:
+            n_frames = await self._forward_pcm(self.tts.synthesize_stream(text))
         except asyncio.CancelledError:
             raise
         except Exception:
             log.exception("session id=%s TTS failed for chunk: %r", self.call_id, text[:80])
+            return
         log.info("speak queued %d frames (~%.1fs) for %r", n_frames, n_frames * 0.02, text[:40])
 
     def _barge_in(self) -> None:
@@ -685,4 +786,8 @@ class CallSession:
             await self.ws.close()
         except Exception:
             log.debug("ws already closed", exc_info=True)
+        if self._rec:
+            saved = self._rec.close()
+            if saved:
+                log.info("recordings for %s: %s", self.call_id, ", ".join(saved))
         log.info("session closed id=%s", self.call_id)

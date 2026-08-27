@@ -15,6 +15,33 @@ class Settings(BaseSettings):
     port: int = 8000
 
     telephony_provider: str = "telnyx"
+
+    # --- Voice provider selection ---
+    # stt: "whisper" (local faster-whisper) | "fish" (api.fish.audio /v1/asr)
+    # tts: "minimax" | "openrouter" (fish s2.1-pro-free:free) | "fish" (live WS)
+    stt_provider: str = "whisper"
+    tts_provider: str = "minimax"
+
+    # OpenRouter TTS (OpenAI-compatible POST {base}/audio/speech; streams
+    # raw little-endian int16 mono PCM, rate declared in Content-Type).
+    or_api_key: str = ""
+    or_tts_base_url: str = "https://openrouter.ai/api/v1"
+    or_tts_model: str = "fish-audio/s2.1-pro-free:free"
+    or_referer: str = ""
+    or_title: str = "CallMind Voice Gateway"
+
+    # Fish Audio native API (requires its own FISH_API_KEY). Enables both
+    # stt_provider=fish and tts_provider=fish (WebSocket /v1/tts/live).
+    fish_api_key: str = ""
+    fish_base_url: str = "https://api.fish.audio"
+    fish_tts_model: str = "s2.1-pro-free"
+    # low | balanced | normal
+    fish_tts_latency: str = "balanced"
+    fish_reference_id: str = ""
+    # Voice controls (Fish /v1/tts params).
+    fish_tts_temperature: float = 0.7
+    fish_tts_top_p: float = 0.7
+
     telnyx_api_key: str = ""
     telnyx_api_base: str = "https://api.telnyx.com"
     telnyx_webhook_public_key: str = ""
@@ -64,6 +91,10 @@ class Settings(BaseSettings):
     tts_pitch: int = 0
 
     greeting: str = "Hi, thanks for calling. How can I help you today?"
+
+    # Dual-track WAV recording of every call (caller + agent legs).
+    record_calls: bool = False
+    recordings_dir: str = "recordings"
 
     memory_db_path: str = "callmind.db"
     kb_dir: str = "kb"
